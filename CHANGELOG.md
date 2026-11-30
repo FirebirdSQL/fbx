@@ -9,7 +9,7 @@
 - Add pool_ping_timeout in the connection string [#32](https://github.com/FirebirdSQL/fbx/pull/32)
 - Add Rows.TypeMap to expose types used to decode values of row [#34](https://github.com/FirebirdSQL/fbx/pull/34)
 - Add server batch information support [#37](https://github.com/FirebirdSQL/fbx/pull/37)
-- Add comparable errors for target_session_attrs: ErrReplicaConnection, ErrPrimaryConnection [#33](https://github.com/FirebirdSQL/fbx/pull/33)
+- Add comparable errors for target_session_attrs [#33](https://github.com/FirebirdSQL/fbx/pull/33)
 - Add default transaction isolation setting, including autocommit [#44](https://github.com/FirebirdSQL/fbx/pull/44)
 - Allow to specify charset and page size when creating database [#52](https://github.com/FirebirdSQL/fbx/pull/52) [#53](https://github.com/FirebirdSQL/fbx/pull/53)
 - Add support for reading text BLOB to standard types in stdlib [#56](https://github.com/FirebirdSQL/fbx/pull/56)
@@ -18,7 +18,7 @@
 
 - Defer cursor Execute until the first Fetch when possible
 - Call user.Current only if system_user is not explicitly specified [#29](https://github.com/FirebirdSQL/fbx/pull/29)
-- Better password masking
+- Improve password masking
 
 ### Fixed
 
