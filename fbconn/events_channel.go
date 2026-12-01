@@ -42,7 +42,7 @@ func (fbConn *FbConn) ensureEventChannel(ctx context.Context) (*eventChannel, er
 		return channel, nil
 	}
 
-	existingChannel, auxPort, err := fbConn.requestAuxEventPort(ctx)
+	existingChannel, network, address, err := fbConn.requestAuxEventAddress(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -50,9 +50,7 @@ func (fbConn *FbConn) ensureEventChannel(ctx context.Context) (*eventChannel, er
 		return existingChannel, nil
 	}
 
-	host := fbConn.eventDialHost()
-	address := net.JoinHostPort(host, strconv.Itoa(auxPort))
-	auxConn, err := fbConn.config.DialFunc(ctx, "tcp", address)
+	auxConn, err := fbConn.config.DialFunc(ctx, network, address)
 	if err != nil {
 		return nil, err
 	}
@@ -78,16 +76,16 @@ func (fbConn *FbConn) ensureEventChannel(ctx context.Context) (*eventChannel, er
 	return channel, nil
 }
 
-func (fbConn *FbConn) requestAuxEventPort(ctx context.Context) (*eventChannel, int, error) {
+func (fbConn *FbConn) requestAuxEventAddress(ctx context.Context) (*eventChannel, string, string, error) {
 	if err := fbConn.lockEventOperation(ctx); err != nil {
-		return nil, 0, err
+		return nil, "", "", err
 	}
 	defer fbConn.unlock()
 
 	if ctx != context.Background() {
 		select {
 		case <-ctx.Done():
-			return nil, 0, newContextAlreadyDoneError(ctx)
+			return nil, "", "", newContextAlreadyDoneError(ctx)
 		default:
 		}
 		fbConn.contextWatcher.Watch(ctx)
@@ -98,35 +96,42 @@ func (fbConn *FbConn) requestAuxEventPort(ctx context.Context) (*eventChannel, i
 	channel := fbConn.eventChannel
 	fbConn.eventMu.Unlock()
 	if channel != nil {
-		return channel, 0, nil
+		return channel, "", "", nil
 	}
 
 	if err := fbConn.client.WriteMessage(&fbproto.OpConnectRequest{}); err != nil {
 		fbConn.asyncClose()
-		return nil, 0, err
+		return nil, "", "", err
 	}
 	if err := fbConn.flushWithPotentialWriteReadDeadlock(); err != nil {
 		fbConn.asyncClose()
-		return nil, 0, err
+		return nil, "", "", err
 	}
 
 	msg, err := fbConn.receiveMessage()
 	if err != nil {
 		fbConn.asyncCloseAfterRead(err)
-		return nil, 0, normalizeTimeoutError(ctx, err)
+		return nil, "", "", normalizeTimeoutError(ctx, err)
 	}
 
 	switch m := msg.(type) {
 	case *fbproto.OpResponse:
+		if fbConn.eventNetwork == "unix" {
+			// Firebird sends the auxiliary socket path as raw bytes for Unix connections.
+			if len(m.Data) == 0 {
+				return nil, "", "", errors.New("empty auxiliary event socket path")
+			}
+			return nil, "unix", string(m.Data), nil
+		}
 		auxPort, parseErr := parseAuxEventPort(m.Data)
 		if parseErr != nil {
-			return nil, 0, parseErr
+			return nil, "", "", parseErr
 		}
-		return nil, auxPort, nil
+		return nil, "tcp", net.JoinHostPort(fbConn.eventDialHost(), strconv.Itoa(auxPort)), nil
 	case *fbproto.ErrorResponse:
-		return nil, 0, ErrorResponseToFbError(m)
+		return nil, "", "", ErrorResponseToFbError(m)
 	default:
-		return nil, 0, fmt.Errorf("unexpected response message type %T while requesting event channel", m)
+		return nil, "", "", fmt.Errorf("unexpected response message type %T while requesting event channel", m)
 	}
 }
 

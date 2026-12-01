@@ -107,6 +107,7 @@ type FbConn struct {
 	eventChannel *eventChannel
 	eventHandles map[int]*EventHandle
 	eventHost    string
+	eventNetwork string
 	eventErr     error
 	// eventErrHandler is notified when the first asynchronous event-channel
 	// error is captured. It should be non-blocking and thread-safe.
@@ -553,6 +554,10 @@ func (fbConn *FbConn) sendContAuth(authData []byte, pluginName string, pluginLis
 // slice of successfully resolved connectOneConfigs and a slice of errors. It is possible for both slices to contain
 // values if some hosts were successfully resolved and others were not.
 func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneConfig, []error) {
+	if config.Socket != "" {
+		return []*connectOneConfig{{network: "unix", address: config.Socket}}, nil
+	}
+
 	// Simplify usage by treating primary config and fallbacks the same.
 	fallbackConfigs := []*FallbackConfig{
 		{
@@ -692,6 +697,7 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 	fbConn := new(FbConn)
 	fbConn.config = config
 	fbConn.target = target
+	fbConn.eventNetwork = connectConfig.network
 	fbConn.eventHost = connectConfig.originalHostname
 	if fbConn.eventHost == "" {
 		fbConn.eventHost = config.Host

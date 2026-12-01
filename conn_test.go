@@ -16,12 +16,48 @@ import (
 
 	"github.com/firebirdsql/fbx"
 	"github.com/firebirdsql/fbx/fbconn"
+	"github.com/firebirdsql/fbx/fbevent"
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/firebirdsql/fbx/fbtype"
 	"github.com/firebirdsql/fbx/fbxtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestConnectUnixSocket(t *testing.T) {
+	connString := os.Getenv("FBX_TEST_UNIX_DATABASE")
+	if connString == "" {
+		t.Skip("set FBX_TEST_UNIX_DATABASE to a Firebird 6 connection string with socket configured")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := fbx.Connect(ctx, connString)
+	require.NoError(t, err)
+	defer closeConn(t, conn)
+
+	var protocol string
+	err = conn.QueryRow(ctx, "select rdb$get_context('SYSTEM', 'NETWORK_PROTOCOL') from rdb$database").Scan(&protocol)
+	require.NoError(t, err)
+	require.Equal(t, "UNIX", protocol)
+
+	manager, err := fbevent.Connect(ctx, connString)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, manager.Close(context.Background())) }()
+
+	subscription, err := manager.Subscribe("fbx_unix_socket_test", 1)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, subscription.Close()) }()
+
+	_, err = conn.Exec(ctx, "execute block as begin post_event 'fbx_unix_socket_test'; end")
+	require.NoError(t, err)
+	select {
+	case event := <-subscription.Events():
+		require.Equal(t, "fbx_unix_socket_test", event.EventName)
+	case <-ctx.Done():
+		t.Fatal("did not receive Firebird event over Unix socket")
+	}
+}
 
 func TestConnect(t *testing.T) {
 	t.Parallel()

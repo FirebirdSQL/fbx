@@ -648,6 +648,21 @@ func TestConfigCopyCanBeUsedToConnect(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestParseConfigUnixSocket(t *testing.T) {
+	const socket = "/run/firebird/firebird.sock"
+
+	for _, connString := range []string{
+		"socket=" + socket + " database=employee",
+		"firebird://localhost/employee?socket=" + socket,
+	} {
+		config, err := fbconn.ParseConfig(connString)
+		require.NoError(t, err)
+		assert.Equal(t, socket, config.Socket)
+		assert.Equal(t, "employee", config.Database)
+		assert.NotContains(t, config.RuntimeParams, "socket")
+	}
+}
+
 func TestNetworkAddress(t *testing.T) {
 	tests := []struct {
 		name        string

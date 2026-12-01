@@ -30,6 +30,7 @@ const DefaultFetchBatchSize = 400
 type Config struct {
 	Host           string
 	Port           uint16
+	Socket         string // Unix socket path. When set, it takes precedence over Host, Port, and Fallbacks.
 	Database       string
 	CreateDatabase bool
 	User           string
@@ -266,6 +267,7 @@ func NetworkAddress(host string, port uint16) (network, address string) {
 //
 //	# Keyword/Value
 //	user=sysdba password=masterkey host=localhost port=3050 database=employee.fdb
+//	user=sysdba password=masterkey socket=/run/firebird/firebird.sock database=employee
 //	user=sysdba password=masterkey host=localhost port=3050 database=new.fdb create_database=true
 //
 // # URL
@@ -275,7 +277,7 @@ func NetworkAddress(host string, port uint16) (network, address string) {
 //
 // ParseConfig recognizes the following environment variables (and their equivalents in the connection string):
 //
-//	FBHOST, FBPORT, FBDATABASE, FBUSER, FBPASSWORD
+//	FBHOST, FBPORT, FBSOCKET, FBDATABASE, FBUSER, FBPASSWORD
 //	FBAPPNAME, FBTZ, FBCONNECT_TIMEOUT, FBFETCH_BATCH_SIZE, FBWIRECOMPRESSION
 //	FBTARGETSESSIONATTRS, FBOPTIONS
 //
@@ -352,6 +354,7 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 
 	config := &Config{
 		createdByParseConfig: true,
+		Socket:               settings["socket"],
 		Database:             settings["database"],
 		CreateDatabase:       convertToBool(settings["create_database"], false),
 		User:                 settings["user"],
@@ -452,6 +455,7 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 	notRuntimeParams := map[string]struct{}{
 		"host":                          {},
 		"port":                          {},
+		"socket":                        {},
 		"database":                      {},
 		"create_database":               {},
 		"user":                          {},
@@ -561,6 +565,7 @@ func parseEnvSettings() map[string]string {
 	nameMap := map[string]string{
 		"FBHOST":               "host",
 		"FBPORT":               "port",
+		"FBSOCKET":             "socket",
 		"FBDATABASE":           "database",
 		"FBUSER":               "user",
 		"FBPASSWORD":           "password",
