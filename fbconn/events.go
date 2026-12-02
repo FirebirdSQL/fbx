@@ -12,6 +12,9 @@ import (
 
 const eventLockRetryInterval = 5 * time.Millisecond
 
+// watchEventResponse watches the context for an event request on the main connection.
+// Manager requests use a separate timeout so the reply can be read even if the
+// listener times out. On success, call the returned cleanup function when the request ends.
 func (fbConn *FbConn) watchEventResponse(ctx context.Context) (context.Context, func(), error) {
 	if ctx == context.Background() {
 		return ctx, func() {}, nil
