@@ -83,6 +83,21 @@ func TestParseConfigURIHostPorts(t *testing.T) {
 			hosts: []string{"localhost"},
 			ports: []uint16{3060},
 		},
+		{
+			query: "?host=/run/firebird/firebird.sock",
+			hosts: []string{"/run/firebird/firebird.sock"},
+			ports: []uint16{3060},
+		},
+		{
+			query: `?host=C:\firebird\firebird.sock`,
+			hosts: []string{`C:\firebird\firebird.sock`},
+			ports: []uint16{3060},
+		},
+		{
+			list:  "%2Frun%2Ffirebird%2Ffirebird.sock",
+			hosts: []string{"/run/firebird/firebird.sock"},
+			ports: []uint16{3060},
+		},
 	}
 
 	for _, scheme := range []string{"firebird", "firebirdsql"} {

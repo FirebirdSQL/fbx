@@ -268,6 +268,7 @@ func NetworkAddress(host string, port uint16) (network, address string) {
 // # URL
 //
 //	firebird://sysdba:masterkey@localhost:3050/employee.fdb
+//	firebird://sysdba:masterkey@/employee?host=/run/firebird/firebird.sock
 //	firebird://sysdba:masterkey@localhost:3050/new.fdb?create_database=true
 //
 // ParseConfig recognizes the following environment variables (and their equivalents in the connection string):
