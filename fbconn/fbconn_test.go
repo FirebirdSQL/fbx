@@ -29,6 +29,7 @@ func TestConnect(t *testing.T) {
 		env  string
 	}{
 		{"TCP", "FBX_TEST_DATABASE"},
+		{"Unix", "FBX_TEST_UNIX_SOCKET_DATABASE"},
 	}
 
 	for _, tt := range tests {
@@ -44,8 +45,18 @@ func TestConnect(t *testing.T) {
 
 			conn, err := fbconn.Connect(ctx, connString)
 			require.NoError(t, err)
+			defer closeConn(t, conn)
 
-			closeConn(t, conn)
+			if tt.name == "Unix" {
+				if conn.ServerVersion().Major < 6 {
+					t.Skip("Unix domain sockets require Firebird 6 or later")
+				}
+				result := conn.Exec(ctx, "select rdb$get_context('SYSTEM', 'NETWORK_PROTOCOL') from rdb$database").Read()
+				require.NoError(t, result.Err)
+				require.Len(t, result.Rows, 1)
+				require.Len(t, result.Rows[0], 1)
+				require.Equal(t, "UNIX", string(result.Rows[0][0]))
+			}
 		})
 	}
 }

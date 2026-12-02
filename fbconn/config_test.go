@@ -648,21 +648,6 @@ func TestConfigCopyCanBeUsedToConnect(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestParseConfigUnixSocket(t *testing.T) {
-	const socket = "/run/firebird/firebird.sock"
-
-	for _, connString := range []string{
-		"socket=" + socket + " database=employee",
-		"firebird://localhost/employee?socket=" + socket,
-	} {
-		config, err := fbconn.ParseConfig(connString)
-		require.NoError(t, err)
-		assert.Equal(t, socket, config.Socket)
-		assert.Equal(t, "employee", config.Database)
-		assert.NotContains(t, config.RuntimeParams, "socket")
-	}
-}
-
 func TestNetworkAddress(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -672,11 +657,17 @@ func TestNetworkAddress(t *testing.T) {
 		wantAddress string
 	}{
 		{
-			name:        "Absolute local database path uses provided port",
-			host:        "/var/lib/firebird/data/employee.fdb",
+			name:        "Unix socket path",
+			host:        "/run/firebird/firebird.sock",
 			port:        3051,
-			wantNet:     "tcp",
-			wantAddress: "localhost:3051",
+			wantNet:     "unix",
+			wantAddress: "/run/firebird/firebird.sock",
+		},
+		{
+			name:        "Windows Unix socket path",
+			host:        `C:\firebird\firebird.sock`,
+			wantNet:     "unix",
+			wantAddress: `C:\firebird\firebird.sock`,
 		},
 		{
 			name:        "Assume TCP for unknown formats",
