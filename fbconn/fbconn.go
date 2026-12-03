@@ -2980,7 +2980,7 @@ func (rr *ResultReader) populateRowsAffected() error {
 	)
 	if err != nil {
 		rr.rowsInfoPopulated = true
-		return err
+		return normalizeTimeoutError(rr.ctx, err)
 	}
 
 	rows := rr.statementDescription.GetAffectedCount()
