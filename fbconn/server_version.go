@@ -76,9 +76,9 @@ func parseServerVersion(raw string) (ServerVersion, error) {
 	}, nil
 }
 
-// parseDatabaseServerVersion validates the length-prefixed entries and parses
+// parseDatabaseVersionInfo validates the length-prefixed entries and parses
 // the first one, which contains the engine version.
-func parseDatabaseServerVersion(entries string) (ServerVersion, error) {
+func parseDatabaseVersionInfo(entries string) (ServerVersion, error) {
 	if len(entries) == 0 || entries[0] == 0 {
 		return ServerVersion{}, fmt.Errorf("database version info contains no entries")
 	}

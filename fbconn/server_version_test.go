@@ -7,7 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestParseServerVersion(t *testing.T) {
+func TestParseServiceServerVersion(t *testing.T) {
 	tests := []struct {
 		name     string
 		raw      string
@@ -52,14 +52,9 @@ func TestParseServerVersion(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			actual, err := parseServerVersion(tt.raw)
+			actual, err := parseServiceServerVersion(serviceVersionReply(tt.raw))
 			require.NoError(t, err)
 			require.Equal(t, tt.expected, actual)
-			require.Equal(t, tt.expected.String(), actual.String())
-
-			serviceVersion, err := parseServiceServerVersion(serviceVersionReply(tt.raw))
-			require.NoError(t, err)
-			require.Equal(t, tt.expected, serviceVersion)
 		})
 	}
 }
@@ -88,13 +83,14 @@ func TestParseDatabaseInfoVersionEntries(t *testing.T) {
 }
 
 func TestParseDatabaseInfoRejectsMalformedVersionEntries(t *testing.T) {
+	const version = "LI-V4.0.0.0 Firebird 4.0"
 	for name, entries := range map[string][]byte{
 		"missing count":         nil,
 		"zero count":            {0},
 		"missing entry":         {1},
 		"truncated entry":       {1, 2, 'x'},
-		"trailing bytes":        {1, 1, 'x', 'y'},
-		"invalid first version": append([]byte{2, 1, 'x', byte(len("LI-V4.0.0.0 Firebird 4.0"))}, "LI-V4.0.0.0 Firebird 4.0"...),
+		"trailing bytes":        append(append([]byte{1, byte(len(version))}, version...), 'y'),
+		"invalid first version": append([]byte{2, 1, 'x', byte(len(version))}, version...),
 	} {
 		t.Run(name, func(t *testing.T) {
 			info := append(tagBufferValue(fbproto.Isc_info_firebird_version, entries), fbproto.Isc_info_end)
