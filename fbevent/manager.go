@@ -559,11 +559,11 @@ func (m *Manager) ensureEventHandler(ctx context.Context, eventName string, stop
 	}
 	conn := m.conn.FbConn()
 	handler := &fbEventHandler{
-		manager:   m,
-		conn:      conn,
-		stop:      stop,
-		eventName: eventName,
-		baseline:  make(chan struct{}),
+		manager:              m,
+		conn:                 conn,
+		stop:                 stop,
+		eventName:            eventName,
+		initialCountReceived: make(chan struct{}),
 	}
 	handle, err := conn.CreateEventHandle(eventName, handler)
 	if err != nil {

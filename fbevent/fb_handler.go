@@ -12,12 +12,12 @@ import (
 )
 
 type fbEventHandler struct {
-	manager   *Manager
-	conn      *fbconn.FbConn
-	stop      <-chan struct{}
-	eventName string
-	handle    *fbconn.EventHandle
-	baseline  chan struct{}
+	manager              *Manager
+	conn                 *fbconn.FbConn
+	stop                 <-chan struct{}
+	eventName            string
+	handle               *fbconn.EventHandle
+	initialCountReceived chan struct{}
 
 	mu         sync.Mutex // serializes queue and cancel operations
 	registered bool
@@ -39,7 +39,7 @@ func (h *fbEventHandler) registerLocked(ctx context.Context, channelErr <-chan e
 	}
 
 	select {
-	case <-h.baseline:
+	case <-h.initialCountReceived:
 	case err := <-channelErr:
 		return err
 	case <-h.stop:
@@ -79,7 +79,7 @@ func (h *fbEventHandler) unregister(ctx context.Context) error {
 func (h *fbEventHandler) unregisterLocked(ctx context.Context) error {
 	if !h.registered {
 		select {
-		case <-h.baseline:
+		case <-h.initialCountReceived:
 			// Firebird consumed the initial request and no live request was queued.
 			return nil
 		default:
@@ -98,12 +98,12 @@ func (h *fbEventHandler) unregisterLocked(ctx context.Context) error {
 }
 
 func (h *fbEventHandler) EventOccurred(handle *fbconn.EventHandle) {
-	// Firebird consumes each queued request once. Only register can queue the
-	// next request after receiving this first counter.
+	// Firebird consumes each queued request once. The first notification wakes
+	// registerLocked so it can queue the next request with the initial count.
 	select {
-	case <-h.baseline:
+	case <-h.initialCountReceived:
 	default:
-		close(h.baseline)
+		close(h.initialCountReceived)
 		return
 	}
 	h.mu.Lock()
