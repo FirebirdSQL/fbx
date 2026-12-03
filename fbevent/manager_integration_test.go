@@ -14,10 +14,36 @@ import (
 	"github.com/firebirdsql/fbx/fbconn"
 	"github.com/firebirdsql/fbx/fbevent"
 	"github.com/firebirdsql/fbx/fbproto"
+	"github.com/firebirdsql/fbx/fbxtest"
 	"github.com/stretchr/testify/require"
 )
 
 var eventNameCounter atomic.Uint64
+
+func TestManagerUnixSocket(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	connString := fbxtest.RequireUnixSocketDatabase(ctx, t)
+	manager, err := fbevent.Connect(ctx, connString)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, manager.Close(context.Background())) }()
+
+	eventName := nextEventName("UNIX")
+	sub, err := manager.Subscribe(eventName, 1)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, sub.Close()) }()
+
+	notifier, err := fbx.Connect(ctx, connString)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, notifier.Close(context.Background())) }()
+	require.NoError(t, postEvents(ctx, notifier, eventName))
+	select {
+	case event := <-sub.Events():
+		require.Equal(t, eventName, event.EventName)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for Unix socket event")
+	}
+}
 
 func TestManagerWaitForEventTimeout(t *testing.T) {
 	connString := requireIntegrationConnString(t)

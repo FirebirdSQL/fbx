@@ -85,6 +85,15 @@ func main() {
 
 See documentation and more usage examples at https://pkg.go.dev/github.com/firebirdsql/fbx
 
+To connect to Firebird 6 over a Unix domain socket, configure
+`RemoteServiceUnixSocket` on the server and use its absolute path as the host.
+
+```text
+user=sysdba password=masterkey host=/run/firebird/firebird.sock database=employee
+```
+
+In a URI, use `firebird:///employee?host=/run/firebird/firebird.sock`.
+
 Wire compression is disabled by default. Enable it with `wire_compression=true` in the connection string
 (`wire_compress` and `wireCompression` are accepted aliases) or with `FBWIRECOMPRESSION=true`.
 

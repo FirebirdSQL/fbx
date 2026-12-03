@@ -696,9 +696,6 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 	if fbConn.eventHost == "" {
 		fbConn.eventHost = config.Host
 	}
-	if isAbsolutePath(fbConn.eventHost) {
-		fbConn.eventHost = "localhost"
-	}
 	fbConn.cleanupDone = make(chan struct{})
 	fbConn.customData = make(map[string]any)
 	fbConn.activeTransactions = make(map[*FBTransaction]struct{})
