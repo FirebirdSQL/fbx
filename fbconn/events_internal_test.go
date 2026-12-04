@@ -26,17 +26,19 @@ func (h *testEventHandler) EventOccurred(*EventHandle) {
 func TestQueueEventClosesConnectionAfterAuxFailure(t *testing.T) {
 	dialErr := errors.New("auxiliary dial failed")
 	for _, tt := range []struct {
-		name      string
-		version   int
-		eventHost string
-		address   string
-		wantError string
-		wantDial  bool
+		name        string
+		version     int
+		eventHost   string
+		address     string
+		wantError   string
+		wantNetwork string
+		wantAddress string
 	}{
-		{"dial failure", fbproto.PROTOCOL_VERSION13, "/tmp/main.sock", "/tmp/events.sock", dialErr.Error(), true},
-		{"invalid socket path", fbproto.PROTOCOL_VERSION13, "/tmp/main.sock", "relative.sock", "invalid auxiliary event socket path", false},
-		{"invalid TCP port", fbproto.PROTOCOL_VERSION13, "localhost", "\x00\x00\x00\x00", "invalid aux event port", false},
-		{"legacy protocol", fbproto.PROTOCOL_VERSION12, "localhost", "\x00\x00\x00\x01", dialErr.Error(), true},
+		{"dial failure", fbproto.PROTOCOL_VERSION13, "/tmp/main.sock", "/tmp/events.sock", dialErr.Error(), "unix", "/tmp/events.sock"},
+		{"relative socket path", fbproto.PROTOCOL_VERSION13, "/tmp/main.sock", "sockets/events.sock", dialErr.Error(), "unix", "sockets/events.sock"},
+		{"empty socket path", fbproto.PROTOCOL_VERSION13, "/tmp/main.sock", "", "invalid auxiliary event socket path", "", ""},
+		{"invalid TCP port", fbproto.PROTOCOL_VERSION13, "localhost", "\x00\x00\x00\x00", "invalid aux event port", "", ""},
+		{"legacy protocol", fbproto.PROTOCOL_VERSION12, "localhost", "\x00\x00\x00\x01", dialErr.Error(), "tcp", "localhost:1"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			client, server := net.Pipe()
@@ -50,9 +52,9 @@ func TestQueueEventClosesConnectionAfterAuxFailure(t *testing.T) {
 			encoding, err := fbproto.NewEncoding("UTF8")
 			require.NoError(t, err)
 			conn.Encoding = encoding
-			var dialed bool
-			conn.config.DialFunc = func(context.Context, string, string) (net.Conn, error) {
-				dialed = true
+			var dialNetwork, dialAddress string
+			conn.config.DialFunc = func(_ context.Context, network, address string) (net.Conn, error) {
+				dialNetwork, dialAddress = network, address
 				return nil, dialErr
 			}
 
@@ -92,7 +94,8 @@ func TestQueueEventClosesConnectionAfterAuxFailure(t *testing.T) {
 			handle, err := newEventHandle("FBX_AUX_FAILURE", &testEventHandler{}, conn.Encoding)
 			require.NoError(t, err)
 			require.ErrorContains(t, conn.QueueEvent(ctx, handle), tt.wantError)
-			require.Equal(t, tt.wantDial, dialed)
+			require.Equal(t, tt.wantNetwork, dialNetwork)
+			require.Equal(t, tt.wantAddress, dialAddress)
 
 			pingCtx, cancelPing := context.WithTimeout(context.Background(), time.Second)
 			defer cancelPing()

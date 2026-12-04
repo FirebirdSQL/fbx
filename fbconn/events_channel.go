@@ -57,7 +57,11 @@ func (fbConn *FbConn) ensureEventChannel(ctx context.Context) (*eventChannel, er
 		return existingChannel, nil
 	}
 
-	network, address := NetworkAddress(host, port)
+	// A zero port identifies the Unix path returned by Firebird, which may be relative.
+	network, address := "unix", host
+	if port != 0 {
+		network, address = NetworkAddress(host, port)
+	}
 	auxConn, err := fbConn.config.DialFunc(ctx, network, address)
 	if err != nil {
 		fbConn.abortAuxEventConnection()
@@ -113,7 +117,7 @@ func (fbConn *FbConn) requestAuxEventAddress(ctx context.Context) (*eventChannel
 		if isAbsolutePath(fbConn.eventHost) {
 			// Firebird sends the auxiliary socket path as raw bytes for Unix connections.
 			path := string(m.Data)
-			if !isAbsolutePath(path) {
+			if path == "" {
 				fbConn.abortAuxEventConnection()
 				return nil, "", 0, errors.New("invalid auxiliary event socket path")
 			}
