@@ -323,9 +323,10 @@ func redactPW(connString string) string {
 	if strings.HasPrefix(connString, "firebird://") || strings.HasPrefix(connString, "firebirdsql://") {
 		return redactURLPassword(connString)
 	}
-	quotedKV := regexp.MustCompile(`password='[^']*'`)
+	const passwordKey = `password[[:space:]]*=[[:space:]]*`
+	quotedKV := regexp.MustCompile(passwordKey + `'[^']*'`)
 	connString = quotedKV.ReplaceAllLiteralString(connString, "password=xxxxx")
-	plainKV := regexp.MustCompile(`password=[^ ]*`)
+	plainKV := regexp.MustCompile(passwordKey + `[^ ]*`)
 	connString = plainKV.ReplaceAllLiteralString(connString, "password=xxxxx")
 	brokenURL := regexp.MustCompile(`:[^:@]+?@`)
 	connString = brokenURL.ReplaceAllLiteralString(connString, ":xxxxx@")

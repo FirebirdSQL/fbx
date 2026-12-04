@@ -928,23 +928,12 @@ connectLoop:
 		dpb.PutString(fbproto.Isc_dpb_client_version, config.ClientVersion)
 	}
 	dpb.PutInt32(fbproto.Isc_dpb_process_id, int32(os.Getpid()))
-	app, ok := config.RuntimeParams["application_name"]
-	if !ok {
-		app, err = os.Executable()
-		if err == nil {
-			if len(app) > 255 {
-				app = app[:255]
-			}
-		} else {
-			app = "fbx"
-		}
-	}
 
-	dpb.PutString(fbproto.Isc_dpb_process_name, app)
-	if searchPath, ok := config.RuntimeParams["search_path"]; ok {
+	dpb.PutString(fbproto.Isc_dpb_process_name, config.ApplicationName)
+	if searchPath, ok := config.AdditionalParams["search_path"]; ok {
 		dpb.PutString(fbproto.Isc_dpb_search_path, searchPath)
 	}
-	if timezone, ok := config.RuntimeParams["timezone"]; ok {
+	if timezone, ok := config.AdditionalParams["timezone"]; ok {
 		dpb.PutString(fbproto.Isc_dpb_session_time_zone, timezone)
 	}
 	dpb.PutString(fbproto.Isc_dpb_auth_plugin_list, authManager.BuildList())
