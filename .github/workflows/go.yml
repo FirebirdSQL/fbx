@@ -84,20 +84,18 @@ jobs:
             ./installer --mode unattended --sysdba_password masterkey
             echo Configure RDB
             cp ci/firebird.conf ci/fbtrace.conf /opt/RedDatabase
-            service_action=start
             if [ "${{ matrix.RDB_PROJECT }}" = "rdb60" ]; then
               socket=/tmp/fbx-firebird.sock
               printf '\nRemoteServiceUnixSocket = %s\n' "$socket" >> /opt/RedDatabase/firebird.conf
               printf 'FBX_TEST_UNIX_SOCKET_DATABASE=database=employee host=%s user=sysdba password=masterkey\n' "$socket" >> "$GITHUB_ENV"
-              service_action=restart
             fi
             g++ -o libfbxci.so -shared -fPIC ci/udrs.cpp -I/opt/RedDatabase/include
             cp libfbxci.so /opt/RedDatabase/plugins/udr
             echo Start RDB
             if [ -e /etc/init.d/reddatabase ]; then
-              /etc/init.d/reddatabase "$service_action"
+              /etc/init.d/reddatabase start
             else
-              /etc/init.d/firebird "$service_action"
+              /etc/init.d/firebird start
             fi
           else
             echo Install dependencies
