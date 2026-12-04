@@ -6,7 +6,7 @@ import (
 	"strconv"
 )
 
-var serverVersionRegexp = regexp.MustCompile(`-V(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?`)
+var serverVersionRegexp = regexp.MustCompile(`^\w{2}-\w(\d+)\.(\d+)\.(\d+)\.(\d+)(?:-\S+)? .+$`)
 
 // ServerVersion identifies the Firebird or RedDatabase server version.
 //
@@ -61,9 +61,6 @@ func parseServerVersion(raw string) (ServerVersion, error) {
 
 	parts := [4]int{}
 	for i, match := range matches[1:] {
-		if match == "" {
-			continue
-		}
 		part, err := strconv.Atoi(match)
 		if err != nil {
 			return ServerVersion{}, fmt.Errorf("server version string parsing error: %q: %w", raw, err)
@@ -77,4 +74,30 @@ func parseServerVersion(raw string) (ServerVersion, error) {
 		Patch: parts[2],
 		Build: parts[3],
 	}, nil
+}
+
+// parseDatabaseVersionInfo validates the length-prefixed entries and parses
+// the first one, which contains the engine version.
+func parseDatabaseVersionInfo(entries string) (ServerVersion, error) {
+	if len(entries) == 0 || entries[0] == 0 {
+		return ServerVersion{}, fmt.Errorf("database version info contains no entries")
+	}
+
+	count := int(entries[0])
+	entries = entries[1:]
+	var first string
+	for i := 0; i < count; i++ {
+		if len(entries) == 0 || int(entries[0]) > len(entries)-1 {
+			return ServerVersion{}, fmt.Errorf("database version info: truncated entry %d", i+1)
+		}
+		end := 1 + int(entries[0])
+		if i == 0 {
+			first = entries[1:end]
+		}
+		entries = entries[end:]
+	}
+	if len(entries) != 0 {
+		return ServerVersion{}, fmt.Errorf("database version info contains trailing bytes")
+	}
+	return parseServerVersion(first)
 }
