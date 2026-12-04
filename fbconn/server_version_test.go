@@ -87,7 +87,7 @@ func TestParseDatabaseInfoRejectsMalformedVersionEntries(t *testing.T) {
 	for name, entries := range map[string][]byte{
 		"missing count":         nil,
 		"zero count":            {0},
-		"missing entry":         {1},
+		"missing second entry":  append([]byte{2, byte(len(version))}, version...),
 		"truncated entry":       {1, 2, 'x'},
 		"trailing bytes":        append(append([]byte{1, byte(len(version))}, version...), 'y'),
 		"invalid first version": append([]byte{2, 1, 'x', byte(len(version))}, version...),
