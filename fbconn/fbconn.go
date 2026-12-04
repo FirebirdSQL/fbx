@@ -1069,7 +1069,7 @@ type requestStartHandler interface {
 	HandleBeforeRequest() error
 }
 
-func (fbConn *FbConn) beforeRequest() error {
+func (fbConn *FbConn) beforeRequest(ctx context.Context) error {
 	if fbConn == nil || fbConn.contextHandler == nil {
 		return nil
 	}
@@ -1077,6 +1077,12 @@ func (fbConn *FbConn) beforeRequest() error {
 	handler, ok := fbConn.contextHandler.(requestStartHandler)
 	if !ok {
 		return nil
+	}
+
+	// Leave a pending reset for the next live request. Custom handlers retain
+	// their opportunity to report a connection error before the context check.
+	if h, ok := handler.(*CancelRequestContextWatcherHandler); ok && h.pendingCancelReset.Load() && ctx.Err() != nil {
+		return newContextAlreadyDoneError(ctx)
 	}
 
 	if err := handler.HandleBeforeRequest(); err != nil {
@@ -1346,7 +1352,7 @@ func (fbConn *FbConn) DropDatabase(ctx context.Context) (err error) {
 	}
 	defer fbConn.unlock()
 
-	if err = fbConn.beforeRequest(); err != nil {
+	if err = fbConn.beforeRequest(ctx); err != nil {
 		return err
 	}
 
@@ -1698,7 +1704,7 @@ func (fbConn *FbConn) prepareTx(ctx context.Context, tx *FBTransaction, sql stri
 	}
 	defer fbConn.unlock()
 
-	if err := fbConn.beforeRequest(); err != nil {
+	if err := fbConn.beforeRequest(ctx); err != nil {
 		return nil, err
 	}
 
@@ -1915,7 +1921,7 @@ func (fbConn *FbConn) ExecImmediateTx(ctx context.Context, tx *FBTransaction, sq
 		return err
 	}
 
-	if err = fbConn.beforeRequest(); err != nil {
+	if err = fbConn.beforeRequest(ctx); err != nil {
 		fbConn.unlock()
 		return err
 	}
@@ -2090,7 +2096,7 @@ func (fbConn *FbConn) Disconnect(ctx context.Context) error {
 	}
 	defer fbConn.unlock()
 
-	if err = fbConn.beforeRequest(); err != nil {
+	if err = fbConn.beforeRequest(ctx); err != nil {
 		return err
 	}
 
@@ -3053,7 +3059,7 @@ func (fbConn *FbConn) Ping(ctx context.Context) error {
 	}
 	defer fbConn.unlock()
 
-	if err = fbConn.beforeRequest(); err != nil {
+	if err = fbConn.beforeRequest(ctx); err != nil {
 		return err
 	}
 
@@ -3340,7 +3346,7 @@ func (fbConn *FbConn) startTransactionTPB(ctx context.Context, tpb []byte, locke
 		}
 		defer fbConn.unlock()
 
-		if err := fbConn.beforeRequest(); err != nil {
+		if err := fbConn.beforeRequest(ctx); err != nil {
 			return nil, err
 		}
 

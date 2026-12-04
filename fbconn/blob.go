@@ -107,7 +107,7 @@ func (fbConn *FbConn) openOrCreateBlob(ctx context.Context, tx *FBTransaction, m
 		}
 		defer fbConn.unlock()
 
-		if err := fbConn.beforeRequest(); err != nil {
+		if err := fbConn.beforeRequest(ctx); err != nil {
 			return 0, 0, err
 		}
 
@@ -596,7 +596,7 @@ func (b *remoteBlob) lockConn(ctx context.Context) (func(), error) {
 		return nil, err
 	}
 
-	if err := b.conn.beforeRequest(); err != nil {
+	if err := b.conn.beforeRequest(ctx); err != nil {
 		b.conn.unlock()
 		return nil, err
 	}

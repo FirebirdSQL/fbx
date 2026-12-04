@@ -512,7 +512,7 @@ func (b *Batch) withConn(ctx context.Context, fn func() error) (err error) {
 		}
 	}()
 
-	if err := b.st.conn.beforeRequest(); err != nil {
+	if err := b.st.conn.beforeRequest(ctx); err != nil {
 		return err
 	}
 

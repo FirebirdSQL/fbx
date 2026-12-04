@@ -232,7 +232,7 @@ func (st *Statement) ExecTx(ctx context.Context, tx *FBTransaction, paramValues 
 		return rr
 	}
 
-	if err := st.conn.beforeRequest(); err != nil {
+	if err := st.conn.beforeRequest(ctx); err != nil {
 		rr.concludeCommand(QueryStatus{}, err)
 		rr.closed = true
 		st.conn.unlock()
@@ -457,7 +457,7 @@ func (st *Statement) internalClose(ctx context.Context, closeOption int) error {
 	}
 	defer st.conn.unlock()
 
-	if err = st.conn.beforeRequest(); err != nil {
+	if err = st.conn.beforeRequest(ctx); err != nil {
 		return err
 	}
 

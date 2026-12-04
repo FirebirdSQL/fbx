@@ -28,7 +28,7 @@ func (tx *FBTransaction) Commit(ctx context.Context) error {
 	}
 	defer tx.Connection.unlock()
 
-	if err = tx.Connection.beforeRequest(); err != nil {
+	if err = tx.Connection.beforeRequest(ctx); err != nil {
 		return err
 	}
 
@@ -84,7 +84,7 @@ func (tx *FBTransaction) Rollback(ctx context.Context) error {
 	}
 	defer tx.Connection.unlock()
 
-	if err = tx.Connection.beforeRequest(); err != nil {
+	if err = tx.Connection.beforeRequest(ctx); err != nil {
 		return err
 	}
 
