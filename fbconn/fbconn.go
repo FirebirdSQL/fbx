@@ -3204,6 +3204,7 @@ type HijackedConn struct {
 	InlineBlobSize     int
 	Config             *Config
 	CustomData         map[string]any
+	eventHost          string // host or socket path selected when the connection was opened
 }
 
 // Hijack extracts the internal connection data. fbConn must be in an idle state with no active transactions,
@@ -3244,6 +3245,7 @@ func (fbConn *FbConn) Hijack() (*HijackedConn, error) {
 		InlineBlobSize:     fbConn.inlineBlobSize,
 		Config:             fbConn.config,
 		CustomData:         fbConn.customData,
+		eventHost:          fbConn.eventHost,
 	}, nil
 }
 
@@ -3272,6 +3274,7 @@ func Construct(hc *HijackedConn) (*FbConn, error) {
 		inlineBlobSize:     hc.InlineBlobSize,
 		config:             hc.Config,
 		customData:         hc.CustomData,
+		eventHost:          hc.eventHost,
 		Encoding:           hc.Client.Encoding,
 
 		status:             connStatusIdle,
