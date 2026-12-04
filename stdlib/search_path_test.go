@@ -71,7 +71,7 @@ func TestSearchPathViaSQLOpenConnString(t *testing.T) {
 
 	config, err := fbx.ParseConfig(os.Getenv("FBX_TEST_DATABASE"))
 	require.NoError(t, err)
-	config.RuntimeParams["search_path"] = schema
+	config.AdditionalParams["search_path"] = schema
 
 	dsn := config.ConnString()
 	switch {

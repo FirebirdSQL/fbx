@@ -149,7 +149,8 @@ func scrubDatabaseConnectionSettings(config *fbconn.Config) {
 	config.MaxBlobCacheSize = 0
 	config.FetchBatchSize = 0
 	config.DPB = nil
-	config.RuntimeParams = nil
+	config.AdditionalParams = nil
 	config.ValidateConnect = nil
 	config.AfterConnect = nil
+	config.ApplicationName = ""
 }

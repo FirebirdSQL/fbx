@@ -25,30 +25,30 @@ func TestConnectorBeforeConnectGetsIndependentConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	config.RuntimeParams["application_name"] = "original"
+	config.AdditionalParams["search_path"] = "original"
 	config.Fallbacks = []*fbconn.FallbackConfig{{Host: "fallback", Port: 3050}}
 
 	callbackErr := errors.New("stop before connect")
 	connector := GetConnector(*config, OptionBeforeConnect(func(_ context.Context, candidate *fbx.ConnConfig) error {
-		if got := candidate.RuntimeParams["application_name"]; got != "original" {
+		if got := candidate.AdditionalParams["search_path"]; got != "original" {
 			return errors.New("connector did not preserve its configuration snapshot")
 		}
 		if got := candidate.Fallbacks[0].Host; got != "fallback" {
 			return errors.New("connector did not preserve its fallback snapshot")
 		}
-		candidate.RuntimeParams["application_name"] = "changed"
+		candidate.AdditionalParams["search_path"] = "changed"
 		candidate.Fallbacks[0].Host = "changed"
 		return callbackErr
 	}))
-	config.RuntimeParams["application_name"] = "outside change"
+	config.AdditionalParams["search_path"] = "outside change"
 	config.Fallbacks[0].Host = "outside change"
 
 	_, err = connector.Connect(context.Background())
 	if !errors.Is(err, callbackErr) {
 		t.Fatalf("Connect error = %v, want %v", err, callbackErr)
 	}
-	if got := config.RuntimeParams["application_name"]; got != "outside change" {
-		t.Fatalf("RuntimeParams mutation leaked from BeforeConnect: got %q", got)
+	if got := config.AdditionalParams["search_path"]; got != "outside change" {
+		t.Fatalf("AdditionalParams mutation leaked from BeforeConnect: got %q", got)
 	}
 	if got := config.Fallbacks[0].Host; got != "outside change" {
 		t.Fatalf("Fallbacks mutation leaked from BeforeConnect: got %q", got)
@@ -123,11 +123,11 @@ func TestDriverRegisteredConfigIsSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	config.RuntimeParams["application_name"] = "original"
+	config.AdditionalParams["search_path"] = "original"
 
 	name := d.registerConnConfig(config)
 	config.Host = "changed"
-	config.RuntimeParams["application_name"] = "changed"
+	config.AdditionalParams["search_path"] = "changed"
 
 	connector, err := d.OpenConnector(name)
 	if err != nil {
@@ -137,16 +137,16 @@ func TestDriverRegisteredConfigIsSnapshot(t *testing.T) {
 	if dc.config.Host != "original" {
 		t.Fatalf("registered Host = %q, want %q", dc.config.Host, "original")
 	}
-	if got := dc.config.RuntimeParams["application_name"]; got != "original" {
-		t.Fatalf("registered application_name = %q, want %q", got, "original")
+	if got := dc.config.AdditionalParams["search_path"]; got != "original" {
+		t.Fatalf("registered search_path = %q, want %q", got, "original")
 	}
 
-	dc.config.RuntimeParams["application_name"] = "connector"
+	dc.config.AdditionalParams["search_path"] = "connector"
 	d.configMu.RLock()
-	registeredApplicationName := d.configs[name].RuntimeParams["application_name"]
+	registeredSearchPath := d.configs[name].AdditionalParams["search_path"]
 	d.configMu.RUnlock()
-	if registeredApplicationName != "original" {
-		t.Fatalf("connector mutation leaked to registered config: got %q", registeredApplicationName)
+	if registeredSearchPath != "original" {
+		t.Fatalf("connector mutation leaked to registered config: got %q", registeredSearchPath)
 	}
 	d.unregisterConnConfig(name)
 }

@@ -54,11 +54,11 @@ func setupSchemas(ctx context.Context, t testing.TB, schemas ...string) {
 func TestParseConfigKeepsSearchPathInConnConfig(t *testing.T) {
 	config, err := fbxpool.ParseConfig("host=localhost pool_max_conns=3 search_path=tenant_1,public")
 	require.NoError(t, err)
-	assert.Equal(t, "tenant_1,public", config.ConnConfig.RuntimeParams["search_path"])
+	assert.Equal(t, "tenant_1,public", config.ConnConfig.AdditionalParams["search_path"])
 	assert.EqualValues(t, 3, config.MaxConns)
 
 	copied := config.Copy()
-	assert.Equal(t, "tenant_1,public", copied.ConnConfig.RuntimeParams["search_path"])
+	assert.Equal(t, "tenant_1,public", copied.ConnConfig.AdditionalParams["search_path"])
 }
 
 func TestPoolSearchPathAppliesToEveryConnection(t *testing.T) {
@@ -77,7 +77,7 @@ func TestPoolSearchPathAppliesToEveryConnection(t *testing.T) {
 
 	config, err := fbxpool.ParseConfig(os.Getenv("FBX_TEST_DATABASE"))
 	require.NoError(t, err)
-	config.ConnConfig.RuntimeParams["search_path"] = schema
+	config.ConnConfig.AdditionalParams["search_path"] = schema
 	config.MaxConns = 3
 	config.MinConns = 3
 

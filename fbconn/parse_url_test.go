@@ -94,7 +94,7 @@ func TestParseConfigURIHostPorts(t *testing.T) {
 				require.Equal(t, "user", config.User)
 				require.Equal(t, "secret", config.Password)
 				require.Equal(t, `C:\db\mydb.fdb`, config.Database)
-				require.Empty(t, config.RuntimeParams)
+				require.Empty(t, config.AdditionalParams)
 				hosts := []string{config.Host}
 				ports := []uint16{config.Port}
 				for _, fallback := range config.Fallbacks {
@@ -268,8 +268,8 @@ func TestParseConfigURIQueryValues(t *testing.T) {
 
 					require.NoError(t, err)
 					require.Equal(t, tt.expected, config.Database)
-					require.NotContains(t, config.RuntimeParams, "dbname")
-					require.NotContains(t, config.RuntimeParams, "database")
+					require.NotContains(t, config.AdditionalParams, "dbname")
+					require.NotContains(t, config.AdditionalParams, "database")
 				}
 			})
 		}
@@ -281,7 +281,7 @@ func TestParseConfigURIQueryValues(t *testing.T) {
 			require.Equal(t, uint16(3200), config.Port)
 			require.Equal(t, "new", config.User)
 			require.Equal(t, "new", config.Password)
-			require.Empty(t, config.RuntimeParams)
+			require.Empty(t, config.AdditionalParams)
 		})
 	}
 }
@@ -294,38 +294,38 @@ func TestParseConfigURIRepeatedParameters(t *testing.T) {
 	}{
 		{
 			name:     "three occurrences",
-			query:    "x=first&x=second&x=third",
-			expected: map[string]string{"x": "third"},
+			query:    "statement_cache_capacity=1&statement_cache_capacity=2&statement_cache_capacity=3",
+			expected: map[string]string{"statement_cache_capacity": "3"},
 		},
 		{
 			name:     "interleaved parameters",
-			query:    "x=first&y=other&x=last",
-			expected: map[string]string{"x": "last", "y": "other"},
+			query:    "statement_cache_capacity=1&batch_insert_pending_size=8&statement_cache_capacity=2",
+			expected: map[string]string{"statement_cache_capacity": "2", "batch_insert_pending_size": "8"},
 		},
 		{
 			name:     "last value empty",
-			query:    "x=first&x=",
-			expected: map[string]string{"x": ""},
+			query:    "statement_cache_capacity=1&statement_cache_capacity=",
+			expected: map[string]string{"statement_cache_capacity": ""},
 		},
 		{
 			name:     "first value empty",
-			query:    "x=&x=last",
-			expected: map[string]string{"x": "last"},
+			query:    "statement_cache_capacity=&statement_cache_capacity=2",
+			expected: map[string]string{"statement_cache_capacity": "2"},
 		},
 		{
 			name:     "encoded last value",
-			query:    "x=first&x=last%2Bvalue",
-			expected: map[string]string{"x": "last+value"},
+			query:    "statement_cache_capacity=1&statement_cache_capacity=1%2B2",
+			expected: map[string]string{"statement_cache_capacity": "1+2"},
 		},
 		{
 			name:     "encoded first key",
-			query:    "%78=first&x=last",
-			expected: map[string]string{"x": "last"},
+			query:    "%73tatement_cache_capacity=1& statement_cache_capacity=2",
+			expected: map[string]string{"statement_cache_capacity": "2"},
 		},
 		{
 			name:     "encoded last key",
-			query:    "x=first&%78=last",
-			expected: map[string]string{"x": "last"},
+			query:    "statement_cache_capacity=1&%73tatement_cache_capacity=2",
+			expected: map[string]string{"statement_cache_capacity": "2"},
 		},
 	}
 	for _, scheme := range []string{"firebird", "firebirdsql"} {
@@ -333,7 +333,7 @@ func TestParseConfigURIRepeatedParameters(t *testing.T) {
 			t.Run(scheme+"/"+tt.name, func(t *testing.T) {
 				config, err := ParseConfig(scheme + "://localhost/db?" + tt.query)
 				require.NoError(t, err)
-				require.Equal(t, tt.expected, config.RuntimeParams)
+				require.Equal(t, tt.expected, config.AdditionalParams)
 			})
 		}
 	}
@@ -419,31 +419,26 @@ func TestParseConfigKeywordWhitespace(t *testing.T) {
 		expected   string
 	}{
 		{
-			connString: "us er=user",
-			key:        "us er",
-			expected:   "user",
+			connString: "search_path = abc",
+			key:        "search_path",
+			expected:   "abc",
 		},
 		{
-			connString: "x = localhost",
-			key:        "x",
-			expected:   "localhost",
+			connString: "search_path =abc",
+			key:        "search_path",
+			expected:   "abc",
 		},
 		{
-			connString: "x =localhost",
-			key:        "x",
-			expected:   "localhost",
-		},
-		{
-			connString: "x= localhost",
-			key:        "x",
-			expected:   "localhost",
+			connString: "search_path= abc",
+			key:        "search_path",
+			expected:   "abc",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.connString, func(t *testing.T) {
 			config, err := ParseConfig(tt.connString)
 			require.NoError(t, err)
-			require.Equal(t, tt.expected, config.RuntimeParams[tt.key])
+			require.Equal(t, tt.expected, config.AdditionalParams[tt.key])
 		})
 	}
 }
@@ -501,17 +496,17 @@ func TestParseConfigURIPasswordDiagnostics(t *testing.T) {
 		},
 		{
 			name:    "query password after at sign and invalid port",
-			tail:    "host:bad/db?tag=x@y&password=uriReviewSecret",
+			tail:    "host:bad/db?user=x@y&password=uriReviewSecret",
 			secrets: []string{"uriReviewSecret"},
 		},
 		{
 			name:    "query password after at sign and malformed percent encoding",
-			tail:    "host:3050/db?tag=x@y&password=uriReviewSecret&bad=%GG",
+			tail:    "host:3050/db?user=x@y&password=uriReviewSecret&bad=%GG",
 			secrets: []string{"uriReviewSecret"},
 		},
 		{
 			name:    "query password after at sign and missing query separator",
-			tail:    "host:3050/db?tag=x@y&password=uriReviewSecret&broken",
+			tail:    "host:3050/db?user=x@y&password=uriReviewSecret&broken",
 			secrets: []string{"uriReviewSecret"},
 		},
 		{
@@ -526,12 +521,12 @@ func TestParseConfigURIPasswordDiagnostics(t *testing.T) {
 		},
 		{
 			name:    "query slash enables heuristic and exposes query password",
-			tail:    "host:bad/db?tag=x@y/z&password=uriReviewSecret",
+			tail:    "host:bad/db?user=x@y/z&password=uriReviewSecret",
 			secrets: []string{"uriReviewSecret"},
 		},
 		{
 			name:    "query at sign disables masking of stranded port password",
-			tail:    "a@u:uriReviewSecret@h/db?tag=x@y",
+			tail:    "a@u:uriReviewSecret@h/db?user=x@y",
 			secrets: []string{"uriReviewSecret"},
 		},
 	}
@@ -680,8 +675,8 @@ func TestParseConfigErrorURIPasswordRedaction(t *testing.T) {
 		},
 		{
 			name:     "repeated passwords and at signs",
-			uri:      "u:one@host:3050/db@name?tag=x@y&password=two&pass%77ord=three",
-			expected: "u:xxxxx@host:3050/db@name?tag=x@y&password=xxxxx&pass%77ord=xxxxx",
+			uri:      "u:one@host:3050/db@name?user=x@y&password=two&pass%77ord=three",
+			expected: "u:xxxxx@host:3050/db@name?user=x@y&password=xxxxx&pass%77ord=xxxxx",
 		},
 	}
 	for _, scheme := range []string{"firebird", "firebirdsql"} {
@@ -852,6 +847,11 @@ func FuzzParseConfigURIQueryRoundTrip(f *testing.F) {
 	})
 }
 
+func TestParseConfigUnknownParameterReturnError(t *testing.T) {
+	_, err := ParseConfig("firebird://user:secret@localhost/path?x=123")
+	require.ErrorContains(t, err, "invalid parameter (x is unknown)")
+}
+
 func TestParseConfigURICharacterCompatibility(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -914,21 +914,9 @@ func TestParseConfigURICharacterCompatibility(t *testing.T) {
 			expected: "a+b",
 		},
 		{
-			name:     "plus in query key and value",
-			uri:      "host/db?x+y=a+b",
-			key:      "x+y",
-			expected: "a+b",
-		},
-		{
 			name:     "encoded plus in query database",
 			uri:      "host/db?dbname=a%2Bb",
 			key:      "database",
-			expected: "a+b",
-		},
-		{
-			name:     "encoded plus in query key and value",
-			uri:      "host/db?x%2By=a%2Bb",
-			key:      "x+y",
 			expected: "a+b",
 		},
 		{
@@ -981,8 +969,8 @@ func TestParseConfigURICharacterCompatibility(t *testing.T) {
 		},
 		{
 			name:     "backslash does not escape query plus",
-			uri:      `host/db?x=a\+b`,
-			key:      "x",
+			uri:      `host/db?timezone=a\+b`,
+			key:      "timezone",
 			expected: `a\+b`,
 		},
 	}
@@ -1004,8 +992,8 @@ func TestParseConfigURICharacterCompatibility(t *testing.T) {
 				case "host":
 					actual = config.Host
 				default:
-					require.Contains(t, config.RuntimeParams, tt.key)
-					actual = config.RuntimeParams[tt.key]
+					require.Contains(t, config.AdditionalParams, tt.key)
+					actual = config.AdditionalParams[tt.key]
 				}
 				require.Equal(t, tt.expected, actual)
 			})

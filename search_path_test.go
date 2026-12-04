@@ -56,7 +56,7 @@ func connectWithSearchPath(ctx context.Context, t testing.TB, searchPath string)
 	t.Helper()
 	config, err := fbx.ParseConfig(os.Getenv("FBX_TEST_DATABASE"))
 	require.NoError(t, err)
-	config.RuntimeParams["search_path"] = searchPath
+	config.AdditionalParams["search_path"] = searchPath
 	conn, err := fbx.ConnectConfig(ctx, config)
 	require.NoError(t, err)
 	return conn
@@ -114,12 +114,47 @@ func setupSearchPathSchemas(ctx context.Context, t testing.TB, conn *fbx.Conn, s
 	})
 }
 
-func TestParseConfigWithoutSearchPathHasNoRuntimeParam(t *testing.T) {
+func TestParseConfigWithEmptyAndNotSpecifiedSearchPathAndTimezone(t *testing.T) {
 	t.Setenv("FBSEARCHPATH", "")
-	config, err := fbx.ParseConfig("host=localhost application_name=fbxtest")
-	require.NoError(t, err)
-	_, ok := config.RuntimeParams["search_path"]
-	assert.False(t, ok)
+	t.Setenv("FBTZ", "")
+	for _, tt := range []struct {
+		confStr string
+		key     string
+		exists  bool
+	}{
+		{
+			confStr: "search_path=",
+			key:     "search_path",
+			exists:  true,
+		},
+		{
+			confStr: "timezone=",
+			key:     "timezone",
+			exists:  true,
+		},
+		{
+			confStr: "host=localhost application_name=fbxtest",
+			key:     "search_path",
+			exists:  false,
+		},
+		{
+			confStr: "host=localhost application_name=fbxtest",
+			key:     "timezone",
+			exists:  false,
+		},
+	} {
+		config, err := fbx.ParseConfig(tt.confStr)
+		require.NoError(t, err)
+		if tt.exists {
+
+			value, ok := config.AdditionalParams[tt.key]
+			assert.True(t, ok)
+			assert.Empty(t, value)
+		} else {
+			_, ok := config.AdditionalParams[tt.key]
+			assert.False(t, ok)
+		}
+	}
 }
 
 func TestParseConfigSearchPathFromEnv(t *testing.T) {
@@ -128,13 +163,13 @@ func TestParseConfigSearchPathFromEnv(t *testing.T) {
 	t.Run("env only", func(t *testing.T) {
 		config, err := fbx.ParseConfig("host=localhost")
 		require.NoError(t, err)
-		assert.Equal(t, "env_schema", config.RuntimeParams["search_path"])
+		assert.Equal(t, "env_schema", config.AdditionalParams["search_path"])
 	})
 
 	t.Run("connection string overrides env", func(t *testing.T) {
 		config, err := fbx.ParseConfig("host=localhost search_path=override")
 		require.NoError(t, err)
-		assert.Equal(t, "override", config.RuntimeParams["search_path"])
+		assert.Equal(t, "override", config.AdditionalParams["search_path"])
 	})
 }
 
@@ -143,12 +178,12 @@ func TestConnConfigCopyPreservesSearchPath(t *testing.T) {
 	require.NoError(t, err)
 
 	copied := config.Copy()
-	assert.Equal(t, "s1,s2", copied.RuntimeParams["search_path"])
+	assert.Equal(t, "s1,s2", copied.AdditionalParams["search_path"])
 	assert.Equal(t, config.ConnString(), copied.ConnString())
 
-	copied.RuntimeParams["search_path"] = "changed"
-	assert.Equal(t, "s1,s2", config.RuntimeParams["search_path"])
-	assert.Equal(t, "changed", copied.RuntimeParams["search_path"])
+	copied.AdditionalParams["search_path"] = "changed"
+	assert.Equal(t, "s1,s2", config.AdditionalParams["search_path"])
+	assert.Equal(t, "changed", copied.AdditionalParams["search_path"])
 }
 
 func TestConnectWithSearchPathOnServersWithoutSchemas(t *testing.T) {
@@ -183,7 +218,7 @@ func TestSearchPathDefault(t *testing.T) {
 
 	conf, err := fbx.ParseConfig(os.Getenv("FBX_TEST_DATABASE"))
 	require.NoError(t, err)
-	delete(conf.RuntimeParams, "search_path")
+	delete(conf.AdditionalParams, "search_path")
 
 	conn, err := fbx.ConnectConfig(ctx, conf)
 	require.NoError(t, err)
@@ -421,7 +456,7 @@ func TestAlterSessionResetDeallocateAllOnlyWhenPathChanges(t *testing.T) {
 		t.Run(mode.String(), func(t *testing.T) {
 			config, err := fbx.ParseConfig(os.Getenv("FBX_TEST_DATABASE"))
 			require.NoError(t, err)
-			config.RuntimeParams["search_path"] = schema1
+			config.AdditionalParams["search_path"] = schema1
 			config.DefaultQueryExecMode = mode
 
 			conn, err := fbx.ConnectConfig(ctx, config)
@@ -585,7 +620,7 @@ func TestAlterSessionResetRestoresSearchPath(t *testing.T) {
 		t.Run(mode.String(), func(t *testing.T) {
 			config, err := fbx.ParseConfig(os.Getenv("FBX_TEST_DATABASE"))
 			require.NoError(t, err)
-			config.RuntimeParams["search_path"] = schema1
+			config.AdditionalParams["search_path"] = schema1
 			config.DefaultQueryExecMode = mode
 
 			conn, err := fbx.ConnectConfig(ctx, config)

@@ -258,8 +258,8 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 	}
 
 	statementCacheCapacity := 512
-	if s, ok := config.RuntimeParams["statement_cache_capacity"]; ok {
-		delete(config.RuntimeParams, "statement_cache_capacity")
+	if s, ok := config.AdditionalParams["statement_cache_capacity"]; ok {
+		delete(config.AdditionalParams, "statement_cache_capacity")
 		n, err := strconv.ParseInt(s, 10, 32)
 		if err != nil {
 			return nil, fbconn.NewParseConfigError(connString, "cannot parse statement_cache_capacity", err)
@@ -268,8 +268,8 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 	}
 
 	defaultQueryExecMode := QueryExecModeCacheStatement
-	if s, ok := config.RuntimeParams["default_query_exec_mode"]; ok {
-		delete(config.RuntimeParams, "default_query_exec_mode")
+	if s, ok := config.AdditionalParams["default_query_exec_mode"]; ok {
+		delete(config.AdditionalParams, "default_query_exec_mode")
 		switch s {
 		case "cache_statement":
 			defaultQueryExecMode = QueryExecModeCacheStatement
@@ -281,8 +281,8 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 	}
 
 	batchInsertPendingSize := defaultBatchInsertPendingSize
-	if s, ok := config.RuntimeParams["batch_insert_pending_size"]; ok {
-		delete(config.RuntimeParams, "batch_insert_pending_size")
+	if s, ok := config.AdditionalParams["batch_insert_pending_size"]; ok {
+		delete(config.AdditionalParams, "batch_insert_pending_size")
 		n, err := strconv.ParseInt(s, 10, 32)
 		if err != nil {
 			return nil, fbconn.NewParseConfigError(connString, "cannot parse batch_insert_pending_size", err)
