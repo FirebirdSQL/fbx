@@ -2462,6 +2462,15 @@ type bufferedCol struct {
 	length int
 }
 
+func (rr *ResultReader) storeValue(value []byte) bufferedCol {
+	if value == nil {
+		return bufferedCol{length: bufferedColNullLength}
+	}
+	col := bufferedCol{start: len(rr.bufferedArena), length: len(value)}
+	rr.bufferedArena = append(rr.bufferedArena, value...)
+	return col
+}
+
 // Result is the saved query response that is returned by calling Read on a ResultReader.
 type Result struct {
 	FieldDescriptions []FieldDescription
@@ -2745,12 +2754,15 @@ func (rr *ResultReader) popBufferedRow() bool {
 
 func (rr *ResultReader) bufferCurrentFetchRows() bool {
 	rr.clearBufferedFetch()
-	colCount := len(rr.fieldDescriptions)
 
-	var rowsBuf [][][]byte
-
+	// ARRAY reads use the same connection and must wait for the full Fetch response.
+	type pendingArray struct {
+		col      int
+		metadata *Array
+		id       int64
+	}
+	var arrays []pendingArray
 	for rr.fetchResp.MoreRows() {
-		rowBuf := [][]byte{}
 		row, msg, err := rr.fbConn.receiveSQLData(rr.statementDescription.StatementInfo.FieldDescriptors)
 		if err != nil {
 			rr.fbConn.asyncCloseAfterRead(err)
@@ -2768,44 +2780,29 @@ func (rr *ResultReader) bufferCurrentFetchRows() bool {
 		}
 
 		rr.rowsFetched++
-		for i := 0; i < colCount; i++ {
-			col := make([]byte, 0)
-			if row.RowData[i] == nil {
-				rowBuf = append(rowBuf, nil)
-				continue
-			}
-			col = append(col, row.RowData[i]...)
-			rowBuf = append(rowBuf, col)
-		}
-		rowsBuf = append(rowsBuf, rowBuf)
-
-		if rr.fetchResp.EndOfCursor() {
-			rr.eoc = true
-		}
-	}
-	if rr.fetchResp.EndOfCursor() {
-		rr.eoc = true
-	}
-	for _, row := range rowsBuf {
-		rowStart := len(rr.bufferedCols)
-		for j, elem := range row {
-			if IsArrayType(uint32(rr.fieldDescriptions[j].Type)) {
-				array, err := getArray(rr.fbConn, rr.ctx, rr.boundTransaction, rr.fieldDescriptions[j].ArrayData, elem)
-				if err != nil {
-					rr.concludeCommand(QueryStatus{}, err)
-					return false
+		rr.bufferedRows = append(rr.bufferedRows, bufferedRow{colStart: len(rr.bufferedCols)})
+		for i := range rr.fieldDescriptions {
+			value := row.RowData[i]
+			field := &rr.fieldDescriptions[i]
+			if IsArrayType(field.Type) {
+				if len(value) > 0 {
+					id := int64(binary.BigEndian.Uint64(value))
+					arrays = append(arrays, pendingArray{len(rr.bufferedCols), field.ArrayData, id})
 				}
-				elem = array
+				value = nil
 			}
-			if elem == nil {
-				rr.bufferedCols = append(rr.bufferedCols, bufferedCol{length: bufferedColNullLength})
-				continue
-			}
-			start := len(rr.bufferedArena)
-			rr.bufferedArena = append(rr.bufferedArena, elem...)
-			rr.bufferedCols = append(rr.bufferedCols, bufferedCol{start: start, length: len(elem)})
+			rr.bufferedCols = append(rr.bufferedCols, rr.storeValue(value))
 		}
-		rr.bufferedRows = append(rr.bufferedRows, bufferedRow{colStart: rowStart})
+	}
+	rr.eoc = rr.fetchResp.EndOfCursor()
+
+	for _, pending := range arrays {
+		value, err := getArray(rr.fbConn, rr.ctx, rr.boundTransaction, pending.metadata, pending.id)
+		if err != nil {
+			rr.concludeCommand(QueryStatus{}, err)
+			return false
+		}
+		rr.bufferedCols[pending.col] = rr.storeValue(value)
 	}
 	return true
 }
@@ -3028,6 +3025,9 @@ func (rr *ResultReader) concludeCommand(queryStatus QueryStatus, err error) {
 
 	rr.queryStatus = queryStatus
 	rr.rowValues = nil
+	rr.bufferedRows = nil
+	rr.bufferedCols = nil
+	rr.bufferedArena = nil
 	rr.commandConcluded = true
 }
 
