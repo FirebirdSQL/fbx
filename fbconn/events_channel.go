@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/firebirdsql/fbx/fbproto/vax"
@@ -41,6 +42,13 @@ func (fbConn *FbConn) ensureEventChannel(ctx context.Context) (*eventChannel, er
 		return channel, nil
 	}
 
+	// Keep the main connection busy until the server accepts the auxiliary
+	// connection or we cancel it.
+	if err := fbConn.lockEventOperation(ctx); err != nil {
+		return nil, err
+	}
+	defer fbConn.unlock()
+
 	existingChannel, host, port, err := fbConn.requestAuxEventAddress(ctx)
 	if err != nil {
 		return nil, err
@@ -52,19 +60,12 @@ func (fbConn *FbConn) ensureEventChannel(ctx context.Context) (*eventChannel, er
 	network, address := NetworkAddress(host, port)
 	auxConn, err := fbConn.config.DialFunc(ctx, network, address)
 	if err != nil {
+		fbConn.abortAuxEventConnection()
 		return nil, err
 	}
 
 	channel = newEventChannel(auxConn)
 	fbConn.eventMu.Lock()
-	if fbConn.eventChannel != nil {
-		existingChannel = fbConn.eventChannel
-		fbConn.eventMu.Unlock()
-		if closeErr := channel.close(); closeErr != nil {
-			fbConn.setEventError(fmt.Errorf("event channel close failed: %w", closeErr))
-		}
-		return existingChannel, nil
-	}
 	fbConn.eventChannel = channel
 	fbConn.eventErr = nil
 	if fbConn.eventHandles == nil {
@@ -77,11 +78,6 @@ func (fbConn *FbConn) ensureEventChannel(ctx context.Context) (*eventChannel, er
 }
 
 func (fbConn *FbConn) requestAuxEventAddress(ctx context.Context) (*eventChannel, string, uint16, error) {
-	if err := fbConn.lockEventOperation(ctx); err != nil {
-		return nil, "", 0, err
-	}
-	defer fbConn.unlock()
-
 	if ctx != context.Background() {
 		select {
 		case <-ctx.Done():
@@ -99,11 +95,9 @@ func (fbConn *FbConn) requestAuxEventAddress(ctx context.Context) (*eventChannel
 		return channel, "", 0, nil
 	}
 
-	if err := fbConn.client.WriteMessage(&fbproto.OpConnectRequest{}); err != nil {
-		fbConn.asyncClose()
-		return nil, "", 0, err
-	}
-	if err := fbConn.flushWithPotentialWriteReadDeadlock(); err != nil {
+	if err := fbConn.withWriteLockAndFlush(func() error {
+		return fbConn.client.WriteMessage(&fbproto.OpConnectRequest{})
+	}); err != nil {
 		fbConn.asyncClose()
 		return nil, "", 0, err
 	}
@@ -120,20 +114,41 @@ func (fbConn *FbConn) requestAuxEventAddress(ctx context.Context) (*eventChannel
 			// Firebird sends the auxiliary socket path as raw bytes for Unix connections.
 			path := string(m.Data)
 			if !isAbsolutePath(path) {
+				fbConn.abortAuxEventConnection()
 				return nil, "", 0, errors.New("invalid auxiliary event socket path")
 			}
 			return nil, path, 0, nil
 		}
 		auxPort, parseErr := parseAuxEventPort(m.Data)
 		if parseErr != nil {
+			fbConn.abortAuxEventConnection()
 			return nil, "", 0, parseErr
 		}
 		return nil, fbConn.eventDialHost(), uint16(auxPort), nil
 	case *fbproto.ErrorResponse:
 		return nil, "", 0, ErrorResponseToFbError(m)
 	default:
+		fbConn.asyncClose()
 		return nil, "", 0, fmt.Errorf("unexpected response message type %T while requesting event channel", m)
 	}
+}
+
+// abortAuxEventConnection is called with the connection locked after the server
+// has supplied an auxiliary address. The main connection is discarded even
+// when the server does not support aborting the pending accept.
+func (fbConn *FbConn) abortAuxEventConnection() {
+	defer fbConn.asyncClose()
+	if fbConn.protocolVersion < fbproto.PROTOCOL_VERSION13 {
+		return
+	}
+
+	fbConn.contextWatcher.Unwatch()
+	if err := fbConn.conn.SetWriteDeadline(time.Now().Add(cleanupGracePeriod)); err != nil {
+		return
+	}
+	_ = fbConn.withWriteLockAndFlush(func() error {
+		return fbConn.client.WriteMessage(&fbproto.OpAbortAuxConnection{})
+	})
 }
 
 func (fbConn *FbConn) eventDialHost() string {
