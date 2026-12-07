@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+
+	"github.com/firebirdsql/fbx/internal/iobufpool"
 )
 
 type XDRReader struct {
@@ -38,13 +40,11 @@ func (x *XDRReader) SkipBytes(n int64) error {
 		_, err := r.Seek(n, io.SeekCurrent)
 		return err
 	default:
-		var tmp [4096]byte
+		buf := iobufpool.Get(int(min(n, 4096)))
+		defer iobufpool.Put(buf)
 		for n > 0 {
-			toRead := int64(len(tmp))
-			if n < toRead {
-				toRead = n
-			}
-			_, err := io.ReadFull(r, tmp[:toRead])
+			toRead := min(n, int64(len(*buf)))
+			_, err := io.ReadFull(r, (*buf)[:toRead])
 			if err != nil {
 				return err
 			}

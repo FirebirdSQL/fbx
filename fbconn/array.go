@@ -218,25 +218,14 @@ func putArray(fbConn *FbConn, ctx context.Context, tx *FBTransaction, arrayData 
 	return id, nil
 }
 
-func getArray(fbConn *FbConn, ctx context.Context, tx *FBTransaction, arrayData *Array, arrId []byte) ([]byte, error) {
-	if len(arrId) == 0 {
-		return nil, nil
-	}
-
-	arrayId := int64(binary.BigEndian.Uint64(arrId))
-
+func getArray(fbConn *FbConn, ctx context.Context, tx *FBTransaction, arrayData *Array, arrayID int64) ([]byte, error) {
 	length, err := arrayData.getSliceLength(arrayData.Dimensions)
 	if err != nil {
 		return nil, err
 	}
 	sdl := arrayData.generateSDL(arrayData.Dimensions)
 
-	array, err := fbConn.getArray(ctx, tx, arrayId, arrayData.BlrTypeId, length, int(arrayData.Length), sdl)
-	if err != nil {
-		return nil, err
-	}
-
-	return array, err
+	return fbConn.getArray(ctx, tx, arrayID, arrayData.BlrTypeId, length, int(arrayData.Length), sdl)
 }
 
 func getSqlTypeFromBlr(datatype uint32) (uint32, error) {

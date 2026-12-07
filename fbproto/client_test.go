@@ -6,9 +6,49 @@ import (
 	"io"
 	"math"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestXDRReaderSkipBytes(t *testing.T) {
+	for _, size := range []int{1, 3, 4096, 8195} {
+		buf := bytes.NewBuffer(append(make([]byte, size), 42))
+		r := NewXDRReader(buf)
+		require.NoError(t, r.SkipBytes(int64(size)))
+		require.Equal(t, []byte{42}, buf.Bytes())
+	}
+	for _, tc := range []struct {
+		available int
+		skip      int64
+		want      error
+	}{
+		{0, 3, io.EOF},
+		{2, 3, io.ErrUnexpectedEOF},
+		{4096, 4097, io.EOF},
+		{4097, 4099, io.ErrUnexpectedEOF},
+	} {
+		r := NewXDRReader(bytes.NewBuffer(make([]byte, tc.available)))
+		require.ErrorIs(t, r.SkipBytes(tc.skip), tc.want)
+	}
+	r := NewXDRReader(iotest.ErrReader(io.ErrClosedPipe))
+	require.NoError(t, r.SkipBytes(0))
+	require.NoError(t, r.SkipBytes(-1))
+	require.ErrorIs(t, r.SkipPadding(1), io.ErrClosedPipe)
+}
+
+func BenchmarkXDRReaderSkipPadding(b *testing.B) {
+	var buf bytes.Buffer
+	r := NewXDRReader(&buf)
+	b.ReportAllocs()
+	for b.Loop() {
+		buf.Reset()
+		buf.WriteString("\x00\x00\x00")
+		if err := r.SkipPadding(1); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
 
 func TestXDRReaderBufferLengths(t *testing.T) {
 	methods := []struct {

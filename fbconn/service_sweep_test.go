@@ -20,7 +20,7 @@ func TestServiceConnSweepParameters(t *testing.T) {
 	}{
 		"defaults need no version query": {},
 		"legacy RDB":                     {"LI-V3.0.8.0 RedDatabase", 2, 17, []byte{100, 2, 0, 0, 0}},
-		"version 4 uses legacy tag":      {"LI-V4.0.0.0", 2, 0, []byte{100, 2, 0, 0, 0}},
+		"version 4 uses legacy tag":      {"LI-V4.0.0.0 Firebird 4.0", 2, 0, []byte{100, 2, 0, 0, 0}},
 		"RDB 5":                          {"LI-V5.0.0.0 RedDatabase", 2, 17, []byte{52, 2, 0, 0, 0}},
 		"Firebird 5":                     {"WI-V5.0.3.1683 Firebird 5.0", 2, 0, []byte{52, 2, 0, 0, 0}},
 		"RDB 6 both parameters":          {"LI-V6.0.0.0 RedDatabase", 2, 17, []byte{52, 2, 0, 0, 0, 101, 17, 0, 0, 0}},

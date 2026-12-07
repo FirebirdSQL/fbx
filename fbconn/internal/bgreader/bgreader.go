@@ -14,12 +14,16 @@ const (
 	StatusStopping
 )
 
+const readBufferSize = 8192
+
 // BGReader is an io.Reader that can optionally buffer reads in the background. It is safe for concurrent use.
 type BGReader struct {
 	r io.Reader
 
 	cond        *sync.Cond
 	status      int32
+	current     readResult
+	offset      int // Position in current.buf; keep the full slice for iobufpool.Put.
 	readResults []readResult
 }
 
@@ -88,24 +92,30 @@ func (r *BGReader) Buffered() int {
 	r.cond.L.Lock()
 	defer r.cond.L.Unlock()
 	n := 0
+	if r.current.buf != nil {
+		n = len(*r.current.buf) - r.offset
+	}
 	for _, rr := range r.readResults {
-		if rr.buf != nil {
-			n += len(*rr.buf)
-		}
+		n += len(*rr.buf)
 	}
 	return n
+}
+
+func (r *BGReader) readChunk() readResult {
+	buf := iobufpool.Get(readBufferSize)
+	n, err := r.r.Read(*buf)
+	*buf = (*buf)[:n]
+	return readResult{buf: buf, err: err}
 }
 
 func (r *BGReader) bgRead() {
 	keepReading := true
 	for keepReading {
-		buf := iobufpool.Get(8192)
-		n, err := r.r.Read(*buf)
-		*buf = (*buf)[:n]
+		result := r.readChunk()
 
 		r.cond.L.Lock()
-		r.readResults = append(r.readResults, readResult{buf: buf, err: err})
-		if r.status == StatusStopping || err != nil {
+		r.readResults = append(r.readResults, result)
+		if r.status == StatusStopping || result.err != nil {
 			r.status = StatusStopped
 			keepReading = false
 		}
@@ -116,44 +126,41 @@ func (r *BGReader) bgRead() {
 
 // Read implements the io.Reader interface.
 func (r *BGReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+
 	r.cond.L.Lock()
 	defer r.cond.L.Unlock()
 
-	if len(r.readResults) > 0 {
-		return r.readFromReadResults(p)
-	}
-
-	// There are no unread background read results and the background reader is stopped.
-	if r.status == StatusStopped {
-		return r.r.Read(p)
-	}
-
-	// Wait for results from the background reader
-	for len(r.readResults) == 0 {
+	for r.current.buf == nil && len(r.readResults) == 0 && r.status != StatusStopped {
 		r.cond.Wait()
 	}
-	return r.readFromReadResults(p)
-}
-
-// readBackgroundResults reads a result previously read by the background reader. r.cond.L must be held.
-func (r *BGReader) readFromReadResults(p []byte) (int, error) {
-	buf := r.readResults[0].buf
-	var err error
-
-	n := copy(p, *buf)
-	if n == len(*buf) {
-		err = r.readResults[0].err
-		iobufpool.Put(buf)
-		if len(r.readResults) == 1 {
-			r.readResults = nil
-		} else {
+	if r.current.buf == nil {
+		switch {
+		case len(r.readResults) > 0:
+			r.current = r.readResults[0]
+			r.readResults[0] = readResult{}
 			r.readResults = r.readResults[1:]
+			if len(r.readResults) == 0 {
+				r.readResults = nil
+			}
+		case len(p) >= readBufferSize:
+			return r.r.Read(p)
+		default:
+			r.current = r.readChunk()
 		}
-	} else {
-		*buf = (*buf)[n:]
-		r.readResults[0].buf = buf
 	}
 
+	n := copy(p, (*r.current.buf)[r.offset:])
+	r.offset += n
+	if r.offset < len(*r.current.buf) {
+		return n, nil
+	}
+	err := r.current.err
+	iobufpool.Put(r.current.buf)
+	r.current = readResult{}
+	r.offset = 0
 	return n, err
 }
 
