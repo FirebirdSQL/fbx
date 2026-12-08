@@ -137,7 +137,7 @@ func (fbConn *FbConn) openOrCreateBlob(ctx context.Context, tx *FBTransaction, m
 
 	resp, err := fbConn.receiveMessage()
 	if err != nil {
-		fbConn.asyncCloseAfterRead(err)
+		fbConn.asyncCloseAfterRead(ctx, err)
 		return 0, 0, err
 	}
 	switch m := resp.(type) {
@@ -228,7 +228,7 @@ func (b *remoteBlob) GetSegmentInto(ctx context.Context, dst []byte) (int, bool,
 
 	msg, err := b.conn.receiveMessage()
 	if err != nil {
-		b.conn.asyncCloseAfterRead(err)
+		b.conn.asyncCloseAfterRead(ctx, err)
 		return 0, false, normalizeTimeoutError(ctx, err)
 	}
 	resp, ok := msg.(*fbproto.OpResponse)
@@ -317,7 +317,7 @@ func (b *remoteBlob) consumePutSegmentResponses(ctx context.Context, segments []
 	for _, segment := range segments {
 		resp, err := b.conn.receiveMessage()
 		if err != nil {
-			b.conn.asyncCloseAfterRead(err)
+			b.conn.asyncCloseAfterRead(ctx, err)
 			return written, normalizeTimeoutError(ctx, err)
 		}
 		switch m := resp.(type) {
@@ -372,7 +372,7 @@ func (b *remoteBlob) PutSegment(ctx context.Context, segment []byte) error {
 
 	resp, err := b.conn.receiveMessage()
 	if err != nil {
-		b.conn.asyncCloseAfterRead(err)
+		b.conn.asyncCloseAfterRead(ctx, err)
 		return normalizeTimeoutError(ctx, err)
 	}
 	switch m := resp.(type) {
@@ -429,7 +429,7 @@ func (b *remoteBlob) Seek(ctx context.Context, offset int, seekMode int) (int64,
 
 	resp, err := b.conn.receiveMessage()
 	if err != nil {
-		b.conn.asyncCloseAfterRead(err)
+		b.conn.asyncCloseAfterRead(ctx, err)
 		return 0, normalizeTimeoutError(ctx, err)
 	}
 	switch m := resp.(type) {
@@ -486,7 +486,7 @@ func (b *remoteBlob) release(ctx context.Context, msg fbproto.ClientMessage) err
 
 	resp, err := b.conn.receiveMessage()
 	if err != nil {
-		b.conn.asyncCloseAfterRead(err)
+		b.conn.asyncCloseAfterRead(ctx, err)
 		return normalizeTimeoutError(ctx, err)
 	}
 	switch m := resp.(type) {
@@ -528,7 +528,7 @@ func (b *remoteBlob) Info(ctx context.Context, items []byte, bufferLength int) (
 		}
 	}
 	truncationHandler := func(InfoTruncationError) {}
-	err = b.conn.getServerInfo(msgBuilder, truncationHandler, func(buf []byte) error {
+	err = b.conn.getServerInfo(ctx, msgBuilder, truncationHandler, func(buf []byte) error {
 		data = buf
 		return nil
 	})

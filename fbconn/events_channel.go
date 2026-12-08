@@ -108,7 +108,7 @@ func (fbConn *FbConn) requestAuxEventAddress(ctx context.Context) (*eventChannel
 
 	msg, err := fbConn.receiveMessage()
 	if err != nil {
-		fbConn.asyncCloseAfterRead(err)
+		fbConn.asyncCloseAfterRead(ctx, err)
 		return nil, "", 0, normalizeTimeoutError(ctx, err)
 	}
 

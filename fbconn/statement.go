@@ -360,7 +360,7 @@ func (st *Statement) internalExecTx(ctx context.Context, tx *FBTransaction, rr *
 
 	msg, err := st.conn.receiveMessage()
 	if err != nil {
-		st.conn.asyncCloseAfterRead(err)
+		st.conn.asyncCloseAfterRead(ctx, err)
 		rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(ctx, err))
 		rr.closed = true
 		return rr
@@ -382,7 +382,7 @@ func (st *Statement) internalExecTx(ctx context.Context, tx *FBTransaction, rr *
 				err = fmt.Errorf("unexpected SQL response message count: %d", r.Messages)
 			}
 			if err != nil {
-				st.conn.asyncCloseAfterRead(err)
+				st.conn.asyncCloseAfterRead(ctx, err)
 				rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(ctx, err))
 				rr.closed = true
 				return rr

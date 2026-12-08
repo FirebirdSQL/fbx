@@ -3,6 +3,7 @@ package fbx_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -718,4 +719,104 @@ func TestTxBeginFuncNestedTransactionRollback(t *testing.T) {
 	err = db.QueryRow(ctx, "select count(*) from tx_beginfunc_nested_rb_test").Scan(&n)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, n)
+}
+
+func TestPreparedTxExecInterruptsBlockedUpdate(t *testing.T) {
+	dsn := os.Getenv("FBX_TEST_DATABASE")
+	if dsn == "" {
+		t.Skip("FBX_TEST_DATABASE is not configured")
+	}
+	cfg := mustParseConfig(t, dsn)
+	cfg.Autocommit = true
+	cfg.DefaultQueryExecMode = fbx.QueryExecModeExec
+	observer := mustConnect(t, cfg)
+	defer closeConn(t, observer)
+	locker := mustConnect(t, cfg)
+	defer closeConn(t, locker)
+
+	table := fmt.Sprintf("FBX_CTX_%x", time.Now().UnixNano())
+	mustExec(t, observer, "create table "+table+" (id integer primary key, v integer not null)")
+	defer mustExec(t, observer, "drop table "+table)
+	mustExec(t, observer, "insert into "+table+" select 1, 0 from rdb$database union all select 2, 0 from rdb$database")
+
+	for _, tc := range []struct {
+		name    string
+		wantErr error
+	}{
+		{"cancel", context.Canceled},
+		{"deadline", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(t.Context(), 15*time.Second)
+			defer stop()
+			lock, err := locker.Begin(ctx)
+			require.NoError(t, err)
+			defer lock.Rollback(ctx)
+			_, err = lock.Exec(ctx, "update "+table+" set v=1 where id=2")
+			require.NoError(t, err)
+
+			conn := mustConnect(t, cfg)
+			defer closeConn(t, conn)
+			tx, err := conn.Begin(ctx)
+			require.NoError(t, err)
+			_, err = tx.Prepare(ctx, "increment", "update "+table+" set v=v+1 where id=?")
+			require.NoError(t, err)
+
+			canceled, cancel := context.WithCancel(ctx)
+			cancel()
+			_, err = tx.Exec(canceled, "increment", 1)
+			require.ErrorIs(t, err, context.Canceled)
+
+			firstCtx, finishFirst := context.WithCancel(ctx)
+			_, err = tx.Exec(firstCtx, "increment", 1)
+			finishFirst()
+			require.NoError(t, err)
+			var value int
+			require.NoError(t, tx.QueryRow(ctx, "select v from "+table+" where id=1").Scan(&value))
+			require.Equal(t, 1, value)
+
+			if tc.wantErr == context.Canceled {
+				commandCtx, cancelCommand := context.WithCancel(ctx)
+				observed := make(chan error, 1)
+				go func() {
+					err := waitForActiveTxCommand(commandCtx, observer, conn.FbConn().AttachmentID())
+					cancelCommand()
+					observed <- err
+				}()
+				_, err = tx.Exec(commandCtx, "increment", 2)
+				cancelCommand()
+				require.NoError(t, <-observed, "the server must be executing the UPDATE before cancel")
+			} else {
+				commandCtx, cancelCommand := context.WithTimeout(ctx, time.Second)
+				_, err = tx.Exec(commandCtx, "increment", 2)
+				cancelCommand()
+			}
+			require.ErrorIs(t, err, tc.wantErr)
+			require.False(t, fbconn.SafeToRetry(err))
+			require.True(t, conn.IsClosed(), "the second row is still locked")
+			require.Error(t, tx.Commit(ctx))
+			require.NoError(t, lock.Rollback(ctx))
+			status, err := observer.Exec(ctx, "update "+table+" set v=v where id=1 and v=0")
+			require.NoError(t, err)
+			require.EqualValues(t, 1, status.RowsAffected())
+		})
+	}
+}
+
+func waitForActiveTxCommand(ctx context.Context, observer *fbx.Conn, attachmentID uint64) error {
+	const sql = "select count(*) from mon$statements where mon$attachment_id=? and mon$state=1"
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var active int
+		err := observer.QueryRow(ctx, sql, int64(attachmentID)).Scan(&active)
+		if err != nil || active > 0 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/firebirdsql/fbx"
 	"github.com/firebirdsql/fbx/fbconn"
+	"github.com/firebirdsql/fbx/fbconn/ctxwatch"
 	"github.com/firebirdsql/fbx/fbxtest"
 	"github.com/stretchr/testify/require"
 )
@@ -1172,14 +1173,17 @@ func TestPreparedBatchAutocommitRollsBackOnRowError(t *testing.T) {
 	require.Equal(t, []batchDMLRow{{ID: 4, Note: "after error"}}, loadBatchDMLRows(t, ctx, checkConn, table))
 }
 
-func TestPreparedBatchCanceledWhileLocked(t *testing.T) {
+func TestPreparedBatchCanceledWhileLockedWithCancelRequest(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	dsn := defaultConnTestRunner.CreateConfig(ctx, t).ConnString()
-	conn := mustConnectString(t, dsn)
+	config := defaultConnTestRunner.CreateConfig(ctx, t)
+	config.BuildContextWatcherHandler = func(c *fbconn.FbConn) ctxwatch.Handler {
+		return &fbconn.CancelRequestContextWatcherHandler{Conn: c}
+	}
+	conn := mustConnect(t, config)
 	defer closeConn(t, conn)
 	skipIfBatchUnsupported(ctx, t, conn)
-	locker := mustConnectString(t, dsn)
+	locker := mustConnectString(t, config.ConnString())
 	defer closeConn(t, locker)
 	table := batchTestTableName(t, "fbx_pb_cancel")
 	_, err := locker.Exec(ctx, "recreate table "+table+" (id integer primary key, v integer)")
