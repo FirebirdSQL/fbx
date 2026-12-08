@@ -42,8 +42,8 @@ func TestQueueEventClosesConnectionAfterAuxFailure(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			client, server := net.Pipe()
-			defer client.Close()
-			defer server.Close()
+			defer func() { _ = client.Close() }()
+			defer func() { _ = server.Close() }()
 			require.NoError(t, server.SetDeadline(time.Now().Add(3*time.Second)))
 
 			conn := newDetachTestConn(client)
