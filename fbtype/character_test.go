@@ -107,6 +107,12 @@ func TestTextCodecFixedCharDecode(t *testing.T) {
 			want:     "嗨  ",
 		},
 		{
+			name:     "utf8 char repairs malformed sequence and keeps padding",
+			metadata: fbtype.NewTypeMetadata(fbproto.SQL_TYPE_TEXT, utf8CharsetID, 12, 0),
+			src:      []byte("a\xe2\x82         "),
+			want:     "a\uFFFD ",
+		},
+		{
 			name:     "varchar uses actual length",
 			metadata: fbtype.NewTypeMetadata(fbproto.SQL_TYPE_VARYING, utf8CharsetID, 12, 0),
 			src:      []byte("嗨"),
