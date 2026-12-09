@@ -1187,6 +1187,40 @@ func TestConnExecContextSuccess(t *testing.T) {
 	})
 }
 
+type failingExecArgument struct{ err error }
+
+func (arg failingExecArgument) Value() (driver.Value, error) { return nil, arg.err }
+
+func TestExecContextArgumentErrorKeepsConnectionAndTransaction(t *testing.T) {
+	testWithAllQueryExecModes(t, func(t *testing.T, db *sql.DB) {
+		db.SetMaxOpenConns(1)
+		ctx := t.Context()
+		arg := failingExecArgument{err: errors.New("cannot encode argument")}
+		const query = "select cast(? as integer) from rdb$database"
+
+		// In autocommit mode the same physical connection must return to the pool.
+		const attachment = "select current_connection from rdb$database"
+		var before, after int64
+		require.NoError(t, db.QueryRowContext(ctx, attachment).Scan(&before))
+		_, err := db.ExecContext(ctx, query, arg)
+		require.ErrorIs(t, err, arg.err)
+		require.NoError(t, db.QueryRowContext(ctx, attachment).Scan(&after))
+		require.Equal(t, before, after)
+
+		// Inside sql.Tx the same server transaction must remain usable.
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback() }()
+		const transaction = "select current_transaction from rdb$database"
+		require.NoError(t, tx.QueryRowContext(ctx, transaction).Scan(&before))
+		_, err = tx.ExecContext(ctx, query, arg)
+		require.ErrorIs(t, err, arg.err)
+		require.NoError(t, tx.QueryRowContext(ctx, transaction).Scan(&after))
+		require.Equal(t, before, after)
+		require.NoError(t, tx.Commit())
+	})
+}
+
 func TestConnQueryContextSuccess(t *testing.T) {
 	testWithAllQueryExecModes(t, func(t *testing.T, db *sql.DB) {
 		rows, err := db.QueryContext(context.Background(), generateSeriesQuery("1", "10", "n"))

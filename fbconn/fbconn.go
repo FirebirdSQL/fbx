@@ -1221,9 +1221,15 @@ func (fbConn *FbConn) ActiveTx() bool {
 	return len(fbConn.activeTransactions) > 0
 }
 
+// ActiveBoundTx reports whether the transaction currently bound to the
+// connection is open. Other transactions on the same connection are excluded.
+func (fbConn *FbConn) ActiveBoundTx() bool {
+	return fbConn.internalTransaction != nil && !fbConn.internalTransaction.Closed
+}
+
 // ActiveExplicitTx returns true if the connection has an active user-managed transaction.
 func (fbConn *FbConn) ActiveExplicitTx() bool {
-	return fbConn.explicitTransaction && fbConn.internalTransaction != nil && !fbConn.internalTransaction.Closed
+	return fbConn.explicitTransaction && fbConn.ActiveBoundTx()
 }
 
 // Client returns the underlying *fbproto.Client
@@ -2079,6 +2085,12 @@ func (fbConn *FbConn) Rollback(ctx context.Context) error {
 		return ErrTransactionClosed
 	}
 	return fbConn.internalTransaction.Rollback(ctx)
+}
+
+// RollbackAutocommitTx rolls back the current driver-managed transaction, if
+// any. A failed rollback makes the connection unusable.
+func (fbConn *FbConn) RollbackAutocommitTx(ctx context.Context) error {
+	return fbConn.rollbackOwnedInternalTx(ctx, fbConn.internalTransaction)
 }
 
 // Disconnect ask server to close remote port

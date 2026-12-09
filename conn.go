@@ -765,6 +765,9 @@ optionLoop:
 		}
 	}()
 
+	// Prepare and BLOB encoding can each start an implicit transaction.
+	// An existing transaction belongs to the caller of an earlier operation.
+	mayStartImplicitTx := tx == nil && c.config.Autocommit && !c.fbConn.ActiveBoundTx()
 	st, temporary, err := c.resolveStatement(ctx, tx, sql, mode)
 	if err != nil {
 		return fbconn.QueryStatus{}, err
@@ -779,7 +782,7 @@ optionLoop:
 			}
 		}()
 	}
-	return c.execPrepared(ctx, tx, st, arguments)
+	return c.execPrepared(ctx, tx, st, arguments, mayStartImplicitTx)
 }
 
 // resolveStatement gives registered names precedence over the execution mode.
@@ -833,9 +836,12 @@ func (c *Conn) getCachedStatement(ctx context.Context, tx *dbTx, sql string) (*f
 	return st, nil
 }
 
-func (c *Conn) execPrepared(ctx context.Context, tx *dbTx, st *fbconn.Statement, arguments []any) (fbconn.QueryStatus, error) {
+func (c *Conn) execPrepared(ctx context.Context, tx *dbTx, st *fbconn.Statement, arguments []any, mayStartImplicitTx bool) (fbconn.QueryStatus, error) {
 	err := c.eqb.Build(ctx, c, tx, c.typeMap, st.Description, arguments)
 	if err != nil {
+		if mayStartImplicitTx {
+			err = operationerror.Join(err, c.fbConn.RollbackAutocommitTx(ctx))
+		}
 		return fbconn.QueryStatus{}, err
 	}
 

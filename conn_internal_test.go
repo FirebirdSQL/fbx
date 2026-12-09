@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/firebirdsql/fbx/fbconn"
@@ -458,13 +459,162 @@ func TestQueryExecModeExecCanceledNextDiscardsImplicitTransaction(t *testing.T) 
 	require.True(t, conn.IsClosed(), "an unresolved implicit transaction must not reach the next query")
 }
 
-type cancelingErrorValuer struct {
+type failingValuer struct {
+	err    error
 	cancel context.CancelFunc
 }
 
-func (v cancelingErrorValuer) Value() (driver.Value, error) {
-	v.cancel()
-	return nil, errors.New("canceling valuer encode error")
+func (v failingValuer) Value() (driver.Value, error) {
+	if v.cancel != nil {
+		v.cancel()
+	}
+	return nil, v.err
+}
+
+func TestExecEncodeErrorAutocommit(t *testing.T) {
+	const sql = "select cast(? as integer) from rdb$database"
+	encodeErr := errors.New("cannot encode argument")
+	for _, tt := range []struct {
+		name      string
+		mode      QueryExecMode
+		named     bool
+		warm      bool
+		cancel    bool
+		rollbacks int
+	}{
+		{name: "temporary", mode: QueryExecModeExec, rollbacks: 1},
+		{name: "cold cache", mode: QueryExecModeCacheStatement, rollbacks: 1},
+		{name: "warm cache", mode: QueryExecModeCacheStatement, warm: true},
+		{name: "named after Prepare", mode: QueryExecModeExec, named: true},
+		{name: "named after execution", mode: QueryExecModeExec, named: true, warm: true},
+		{name: "canceled during cold cache encoding", mode: QueryExecModeCacheStatement, cancel: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			config := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
+			config.Autocommit = true
+			config.DefaultQueryExecMode = tt.mode
+			conn := mustConnect(t, config)
+			defer func() { require.NoError(t, conn.Close(ctx)) }()
+
+			query := sql
+			if tt.named {
+				query = "encode_error"
+				_, err := conn.Prepare(ctx, query, sql)
+				require.NoError(t, err)
+			}
+			var n int32
+			if tt.warm {
+				require.NoError(t, conn.QueryRow(ctx, query, 1).Scan(&n))
+			}
+			// A separate Prepare leaves its transaction open until first execution.
+			activeBefore := conn.FbConn().ActiveTx()
+			require.Equal(t, tt.named && !tt.warm, activeBefore)
+
+			var trace strings.Builder
+			client := conn.FbConn().Client()
+			client.Trace(&trace, fbproto.TracerOptions{SuppressTimestamps: true})
+			requestCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			arg := failingValuer{err: encodeErr}
+			if tt.cancel {
+				arg.cancel = cancel
+			}
+			_, err := conn.Exec(requestCtx, query, arg)
+			client.Untrace()
+			require.ErrorIs(t, err, encodeErr)
+			require.False(t, fbconn.SafeToRetry(err))
+			require.NotContains(t, trace.String(), "C\tExecute ")
+			require.Equal(t, tt.rollbacks, strings.Count(trace.String(), "C\tRollback\n"))
+			if tt.cancel {
+				require.ErrorIs(t, err, context.Canceled)
+				require.True(t, conn.IsClosed())
+				return
+			}
+			require.Equal(t, activeBefore, conn.FbConn().ActiveTx())
+			require.NoError(t, conn.QueryRow(ctx, query, 42).Scan(&n))
+			require.EqualValues(t, 42, n)
+		})
+	}
+}
+
+func TestExecEncodeErrorInBlobReaderOnWarmCache(t *testing.T) {
+	ctx := t.Context()
+	config := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
+	config.Autocommit = true
+	config.DefaultQueryExecMode = QueryExecModeCacheStatement
+	conn := mustConnect(t, config)
+	defer func() { require.NoError(t, conn.Close(ctx)) }()
+
+	const sql = "select octet_length(cast(? as blob sub_type binary)) from rdb$database"
+	var size int64
+	require.NoError(t, conn.QueryRow(ctx, sql, []byte{1}).Scan(&size))
+	require.False(t, conn.FbConn().ActiveTx())
+
+	readErr := errors.New("cannot read BLOB source")
+	_, err := conn.Exec(ctx, sql, iotest.ErrReader(readErr))
+	require.ErrorIs(t, err, readErr)
+	require.False(t, conn.FbConn().ActiveTx())
+	require.NoError(t, conn.QueryRow(ctx, sql, []byte{1, 2}).Scan(&size))
+	require.EqualValues(t, 2, size)
+}
+
+func TestExecEncodeErrorPreservesUserTransaction(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("explicit=%t", explicit), func(t *testing.T) {
+			ctx := t.Context()
+			config := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
+			config.Autocommit = explicit
+			config.DefaultQueryExecMode = QueryExecModeExec
+			conn := mustConnect(t, config)
+			defer func() { require.NoError(t, conn.Close(ctx)) }()
+
+			exec, row, rollback := conn.Exec, conn.QueryRow, conn.Rollback
+			if explicit {
+				tx, err := conn.Begin(ctx)
+				require.NoError(t, err)
+				exec, row, rollback = tx.Exec, tx.QueryRow, tx.Rollback
+			}
+			const txID = "select current_transaction from rdb$database"
+			var before, after int64
+			require.NoError(t, row(ctx, txID).Scan(&before))
+			encodeErr := errors.New("cannot encode argument")
+			_, err := exec(ctx, "select cast(? as integer) from rdb$database", failingValuer{err: encodeErr})
+			require.ErrorIs(t, err, encodeErr)
+			require.NoError(t, row(ctx, txID).Scan(&after))
+			require.Equal(t, before, after, "the caller must still own the same transaction")
+			require.NoError(t, rollback(ctx))
+		})
+	}
+}
+
+func TestExecEncodeErrorWithAnotherOpenTransaction(t *testing.T) {
+	ctx := t.Context()
+	config := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
+	config.Autocommit = true
+	conn := mustConnect(t, config)
+	defer func() { require.NoError(t, conn.Close(ctx)) }()
+	tx, err := conn.Begin(ctx)
+	require.NoError(t, err)
+	current, err := conn.Begin(ctx)
+	require.NoError(t, err)
+	require.NoError(t, current.Rollback(ctx))
+	require.True(t, conn.FbConn().ActiveTx())
+	require.False(t, conn.FbConn().ActiveBoundTx())
+
+	var trace strings.Builder
+	client := conn.FbConn().Client()
+	client.Trace(&trace, fbproto.TracerOptions{SuppressTimestamps: true})
+	encodeErr := errors.New("cannot encode argument")
+	_, err = conn.Exec(ctx, "select cast(? as integer) from rdb$database", QueryExecModeExec, failingValuer{err: encodeErr})
+	client.Untrace()
+	require.ErrorIs(t, err, encodeErr)
+	require.Equal(t, 1, strings.Count(trace.String(), "C\tRollback\n"))
+	require.False(t, conn.FbConn().ActiveBoundTx())
+	var n int32
+	require.NoError(t, tx.QueryRow(ctx, "select 42 from rdb$database").Scan(&n))
+	require.EqualValues(t, 42, n)
+	require.NoError(t, tx.Commit(ctx))
 }
 
 func TestQueryExecModeExecEncodeFailureWithCanceledContextDeallocatesStatement(t *testing.T) {
@@ -477,8 +627,9 @@ func TestQueryExecModeExecEncodeFailureWithCanceledContextDeallocatesStatement(t
 
 	sql := "select cast(? as integer) from rdb$database where 'query_exec_encode_cancel' = 'query_exec_encode_cancel'"
 	ctx, cancel := context.WithCancel(context.Background())
-	_, err := conn.Query(ctx, sql, cancelingErrorValuer{cancel: cancel})
-	require.ErrorContains(t, err, "canceling valuer encode error")
+	encodeErr := errors.New("canceling valuer encode error")
+	_, err := conn.Query(ctx, sql, failingValuer{err: encodeErr, cancel: cancel})
+	require.ErrorIs(t, err, encodeErr)
 
 	assert.EqualValues(t, 0, countStatementHandlesForSQL(t, conn, sql))
 }
