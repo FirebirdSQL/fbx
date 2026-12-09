@@ -442,8 +442,7 @@ func decodeFBString(src []byte, varying bool, length uint32, enc *fbproto.Encodi
 }
 
 func encodeFBString(src string, length uint32, enc *fbproto.Encoding) ([]byte, error) {
-	var err error
-	res, err := enc.Encoder.String(src)
+	res, err := enc.EncodeString(src)
 	if err != nil {
 		return nil, err
 	}

@@ -595,7 +595,7 @@ func (w *blobWriter) WriteString(s string) (int, error) {
 		return 0, errBlobClosed
 	}
 	if w.blob.config.subType == fbproto.BLOB_SUB_TYPE_TEXT && w.blob.config.encoding != nil {
-		data, err := w.blob.config.encoding.Encoder.Bytes([]byte(s))
+		data, err := w.blob.config.encoding.EncodeStringBytes(s)
 		if err != nil {
 			return 0, err
 		}
