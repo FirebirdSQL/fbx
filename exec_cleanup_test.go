@@ -107,6 +107,55 @@ func testCommittedOperationCleanup(t *testing.T, query bool) {
 	t.Logf("committed rows=%d; retry=%t; error=%v", count, fbconn.SafeToRetry(err), err)
 }
 
+func TestCanceledRowsCloseDoesNotCommitReturningInsert(t *testing.T) {
+	dsn := os.Getenv("FBX_TEST_DATABASE")
+	if dsn == "" {
+		t.Skip("FBX_TEST_DATABASE is not configured")
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 15*time.Second)
+	defer stop()
+	config := mustParseConfig(t, dsn)
+	config.Autocommit = true
+	config.DefaultQueryExecMode = QueryExecModeExec
+	observer := mustConnect(t, config)
+	defer func() { _ = observer.Close(ctx) }()
+	table := fmt.Sprintf("FBX_CANCEL_%x", time.Now().UnixNano())
+	_, err := observer.Exec(ctx, "create table "+table+" (id integer primary key)")
+	require.NoError(t, err)
+	defer func() {
+		_, err := observer.Exec(ctx, "drop table "+table)
+		assert.NoError(t, err)
+	}()
+
+	// Let Close finish receiving the affected-row count even after cancel.
+	// This exercises cancellation at the subsequent implicit commit.
+	config = config.Copy()
+	config.BuildContextWatcherHandler = func(conn *fbconn.FbConn) ctxwatch.Handler {
+		return &fbconn.DeadlineContextWatcherHandler{Conn: conn.Conn(), DeadlineDelay: 5 * time.Second}
+	}
+	conn := mustConnect(t, config)
+	defer func() { _ = conn.Close(ctx) }()
+	queryCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	rows, err := conn.Query(queryCtx, "insert into "+table+" (id) values (1) returning id")
+	require.NoError(t, err)
+	defer rows.Close()
+	require.True(t, rows.Next())
+	var id int
+	require.NoError(t, rows.Scan(&id))
+	require.Equal(t, 1, id)
+
+	cancel()
+	rows.Close()
+	assert.ErrorIs(t, rows.Err(), context.Canceled)
+	assert.False(t, fbconn.SafeToRetry(rows.Err()))
+	assert.True(t, conn.IsClosed())
+
+	// Inserting the same key proves that Firebird rolled back the first INSERT.
+	_, err = observer.Exec(ctx, "insert into "+table+" (id) values (1)")
+	require.NoError(t, err)
+}
+
 func TestBeginFuncCanceledCommitDoesNotAuthorizeCallbackRetry(t *testing.T) {
 	if os.Getenv("FBX_TEST_DATABASE") == "" {
 		t.Skip("FBX_TEST_DATABASE is not configured")

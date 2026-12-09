@@ -5,10 +5,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/firebirdsql/fbx/fbproto"
@@ -82,26 +84,76 @@ func TestInternalCommitLostReplyDisallowsRetry(t *testing.T) {
 	t.Logf("retry=%t; error=%v", SafeToRetry(err), err)
 }
 
-func TestInternalCommitCanceledBeforeSendRollsBack(t *testing.T) {
-	conn, tx, server := retryTestTransaction(t)
-	done := make(chan error, 1)
-	go func() {
-		err := retryTestRequest(fbproto.NewXDRReader(server), fbproto.Op_rollback)
-		if err == nil {
-			err = retryTestResponse(fbproto.NewXDRWriter(server), 0)
-		}
-		done <- err
-	}()
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	err := conn.commitInternalTx(ctx, tx)
-	require.ErrorIs(t, err, context.Canceled)
-	assert.False(t, SafeToRetry(err), "the SQL preceding commit has already executed")
-	require.NoError(t, <-done)
-	assert.False(t, conn.IsClosed(), "confirmed rollback preserves the connection")
-	assert.True(t, tx.Closed)
-	assert.False(t, conn.ActiveTx(), "the next request must not inherit the transaction")
-	t.Logf("closed=%t; active=%t; retry=%t", conn.IsClosed(), conn.ActiveTx(), SafeToRetry(err))
+func TestResultReaderAutocommitCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		opcode       int
+		partialWrite bool
+	}{
+		{name: "before_commit"},
+		{name: "writing_commit", opcode: fbproto.Op_commit, partialWrite: true},
+		{name: "reading_commit", opcode: fbproto.Op_commit},
+		{name: "writing_rollback", opcode: fbproto.Op_rollback, partialWrite: true},
+		{name: "reading_rollback", opcode: fbproto.Op_rollback},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, tx, peer := retryTestTransaction(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			require.NoError(t, conn.lock())
+			conn.contextWatcher.Watch(ctx)
+			// The DML response and affected-row count have both been received.
+			reader := &ResultReader{
+				fbConn:             conn,
+				ctx:                ctx,
+				boundTransaction:   tx,
+				sqlMayHaveExecuted: true,
+				rowsInfoPopulated:  true,
+			}
+			if tc.opcode == 0 {
+				cancel()
+			}
+			var resultErr error
+			done := make(chan struct{})
+			go func() {
+				resultErr = reader.Read().Err
+				close(done)
+			}()
+			defer func() {
+				_ = peer.Close()
+				<-done
+			}()
+
+			r := fbproto.NewXDRReader(peer)
+			if tc.opcode == fbproto.Op_rollback {
+				require.NoError(t, retryTestRequest(r, fbproto.Op_commit))
+				require.NoError(t, retryTestResponse(fbproto.NewXDRWriter(peer), fbproto.Isc_deadlock))
+			}
+			if tc.partialWrite {
+				opcode, err := r.ReadInt32()
+				require.NoError(t, err)
+				require.Equal(t, tc.opcode, opcode)
+			} else if tc.opcode != 0 {
+				require.NoError(t, retryTestRequest(r, tc.opcode))
+			}
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("canceled autocommit still waiting for the peer")
+			}
+			require.ErrorIs(t, resultErr, context.Canceled)
+			require.False(t, SafeToRetry(resultErr), "the SQL preceding commit has already executed")
+			require.True(t, conn.IsClosed())
+			if tc.opcode == fbproto.Op_rollback {
+				var fbErr *FbError
+				require.ErrorAs(t, resultErr, &fbErr)
+				require.Contains(t, fbErr.GdsCodes, fbproto.Isc_deadlock)
+			}
+			_, err := r.ReadInt32()
+			require.ErrorIs(t, err, io.EOF, "no further bytes may be sent after cancellation")
+		})
+	}
 }
 
 func TestInternalCommitRefusalRollsBack(t *testing.T) {
@@ -143,6 +195,61 @@ func TestInternalCommitRefusalRollsBack(t *testing.T) {
 				assert.Contains(t, err.Error(), "rollback internal tx")
 			}
 		})
+	}
+}
+
+func TestRejectedCommitRollbackWithBackground(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, tx, peer := retryTestTransaction(t)
+		require.NoError(t, peer.SetDeadline(time.Now().Add(time.Minute)))
+		result := make(chan error, 1)
+		go func() { result <- conn.commitInternalTx(context.Background(), tx) }()
+
+		r, w := fbproto.NewXDRReader(peer), fbproto.NewXDRWriter(peer)
+		require.NoError(t, retryTestRequest(r, fbproto.Op_commit))
+		require.NoError(t, retryTestResponse(w, fbproto.Isc_deadlock))
+		require.NoError(t, retryTestRequest(r, fbproto.Op_rollback))
+		time.Sleep(10 * time.Second) // Virtual time, longer than the old cleanup timeout.
+		require.NoError(t, retryTestResponse(w, 0))
+
+		err := <-result
+		var fbErr *FbError
+		require.ErrorAs(t, err, &fbErr)
+		require.Contains(t, fbErr.GdsCodes, fbproto.Isc_deadlock)
+		require.False(t, conn.IsClosed())
+		require.False(t, conn.ActiveTx())
+	})
+}
+
+func TestResultReaderCancelDuringRollbackAfterStatementError(t *testing.T) {
+	conn, tx, peer := retryTestTransaction(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	require.NoError(t, conn.lock())
+	conn.contextWatcher.Watch(ctx)
+	sqlErr := &FbError{GdsCodes: []int{fbproto.Isc_unique_key_violation}}
+	reader := ResultReader{
+		fbConn:             conn,
+		ctx:                ctx,
+		boundTransaction:   tx,
+		sqlMayHaveExecuted: true,
+		err:                sqlErr,
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := reader.Close()
+		result <- err
+	}()
+	require.NoError(t, retryTestRequest(fbproto.NewXDRReader(peer), fbproto.Op_rollback))
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, sqlErr)
+		require.ErrorIs(t, err, context.Canceled)
+		require.False(t, SafeToRetry(err))
+		require.True(t, conn.IsClosed())
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled rollback is still waiting for the server response")
 	}
 }
 
@@ -264,12 +371,10 @@ func TestAutocommitCanceledBeforeCommitDoesNotLeakRows(t *testing.T) {
 	err := conn.commitInternalTx(canceled, conn.internalTransaction)
 	require.ErrorIs(t, err, context.Canceled)
 	assert.False(t, SafeToRetry(err))
-	assert.True(t, conn.IsClosed() || !conn.ActiveTx())
-	if conn.IsClosed() {
-		config.Autocommit = true
-		conn = retryTestConnect(t, ctx, config)
-	}
-	require.NoError(t, conn.ExecImmediate(ctx, "insert into "+table+" (id) values (2)"))
+	require.True(t, conn.IsClosed())
+	config.Autocommit = true
+	nextConn := retryTestConnect(t, ctx, config)
+	require.NoError(t, nextConn.ExecImmediate(ctx, "insert into "+table+" (id) values (2)"))
 	previousRows := retryTestCount(t, ctx, admin, table, 1)
 	nextRows := retryTestCount(t, ctx, admin, table, 2)
 	t.Logf("rows from failed call=%d; rows from next call=%d", previousRows, nextRows)

@@ -1205,7 +1205,7 @@ func TestPreparedBatchCanceledWhileLockedWithCancelRequest(t *testing.T) {
 	require.NoError(t, err)
 	pb, err := conn.PrepareBatch(ctx, "update "+table+" set v = ? where id = ?")
 	require.NoError(t, err)
-	defer func() { require.NoError(t, pb.Close(ctx)) }()
+	defer func() { _ = pb.Close(ctx) }()
 	require.NoError(t, pb.Add(10, 1))
 	require.NoError(t, pb.Add(20, 2))
 	requestCtx, cancelRequest := context.WithTimeout(ctx, 300*time.Millisecond)
@@ -1218,14 +1218,10 @@ func TestPreparedBatchCanceledWhileLockedWithCancelRequest(t *testing.T) {
 	var batchErr *fbx.BatchExecutionError
 	require.ErrorAs(t, err, &batchErr)
 	require.EqualValues(t, 1, result.Affected)
+	require.True(t, conn.IsClosed(), "the canceled batch cannot finish its implicit transaction")
 	require.NoError(t, tx.Rollback(ctx))
-	require.False(t, conn.IsClosed(), "successful server cancellation must preserve the connection")
-	require.False(t, conn.FbConn().ActiveTx())
-	var sum int
-	require.NoError(t, conn.QueryRow(ctx, "select sum(v) from "+table).Scan(&sum))
-	require.Zero(t, sum, "the next query must not commit the first batch row")
-	require.NoError(t, pb.Add(30, 1))
-	result, err = pb.Exec(ctx)
+	// A second attachment can take the row lock and sees the original value.
+	updated, err := locker.Exec(ctx, "update "+table+" set v = 30 where id = 1 and v = 0")
 	require.NoError(t, err)
-	require.EqualValues(t, 1, result.Affected, "batch remains usable after confirmed server cancellation")
+	require.EqualValues(t, 1, updated.RowsAffected())
 }

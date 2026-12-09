@@ -194,7 +194,7 @@ func TestDeferredExecuteCancelInterruptsLargeWrite(t *testing.T) {
 	}
 }
 
-func TestDeferredExecuteCanceledFetchRollsBack(t *testing.T) {
+func TestDeferredExecuteCanceledFetchDiscardsImplicitTransaction(t *testing.T) {
 	conn, st, server, _, canceled := newDeferredExecutePipe(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -207,22 +207,20 @@ func TestDeferredExecuteCanceledFetchRollsBack(t *testing.T) {
 	}
 	require.False(t, rr.NextRow())
 
-	serverDone := make(chan error, 1)
+	require.NoError(t, server.SetDeadline(time.Now().Add(2*time.Second)))
+	closeDone := make(chan error, 1)
 	go func() {
-		serverDone <- respondToDeferredExecuteAndRollback(server)
+		_, err := rr.Close()
+		closeDone <- err
 	}()
-	_, err := rr.Close()
+	require.NoError(t, respondToDeferredRequest(server, fbproto.Op_execute, 24))
+	var next [1]byte
+	_, err := server.Read(next[:])
+	require.ErrorIs(t, err, io.EOF, "no rollback is sent after the deferred Execute drains")
+	err = <-closeDone
 	require.ErrorIs(t, err, context.Canceled)
 	require.False(t, SafeToRetry(err))
-	require.False(t, conn.ActiveTx(), "Close must roll back the implicit transaction")
-	require.False(t, conn.IsClosed())
-	require.False(t, conn.IsBusy())
-	select {
-	case err := <-serverDone:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("server did not receive the rollback")
-	}
+	require.True(t, conn.IsClosed())
 }
 
 func TestDeferredExecuteCallerErrorDisallowsRetry(t *testing.T) {
@@ -233,7 +231,11 @@ func TestDeferredExecuteCallerErrorDisallowsRetry(t *testing.T) {
 
 	serverDone := make(chan error, 1)
 	go func() {
-		serverDone <- respondToDeferredExecuteAndRollback(server)
+		err := respondToDeferredRequest(server, fbproto.Op_execute, 24)
+		if err == nil {
+			err = respondToDeferredRequest(server, fbproto.Op_rollback, 8)
+		}
+		serverDone <- err
 	}()
 	_, err := rr.Close()
 	require.ErrorIs(t, err, callerErr)
@@ -249,28 +251,15 @@ func TestDeferredExecuteCallerErrorDisallowsRetry(t *testing.T) {
 	}
 }
 
-func respondToDeferredExecuteAndRollback(server net.Conn) error {
-	response := make([]byte, 24)
-	binary.BigEndian.PutUint32(response, fbproto.Op_response)
-	for _, request := range []struct {
-		op   uint32
-		size int
-	}{
-		{fbproto.Op_execute, 24},
-		{fbproto.Op_rollback, 8},
-	} {
-		packet := make([]byte, request.size)
-		if _, err := io.ReadFull(server, packet); err != nil {
-			return err
-		}
-		if op := binary.BigEndian.Uint32(packet); op != request.op {
-			return fmt.Errorf("received operation %d, expected %d", op, request.op)
-		}
-		if _, err := server.Write(response); err != nil {
-			return err
-		}
+func respondToDeferredRequest(server net.Conn, want uint32, size int) error {
+	packet := make([]byte, size)
+	if _, err := io.ReadFull(server, packet); err != nil {
+		return err
 	}
-	return nil
+	if op := binary.BigEndian.Uint32(packet); op != want {
+		return fmt.Errorf("received operation %d, expected %d", op, want)
+	}
+	return writeProbeResponse(fbproto.NewXDRWriter(server), 0)
 }
 
 func TestDeferredExecuteInternalReadCleanupTimeout(t *testing.T) {

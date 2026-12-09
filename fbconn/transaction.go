@@ -49,7 +49,7 @@ func (tx *FBTransaction) Commit(ctx context.Context) error {
 		return tx.Connection.client.WriteMessage(&opCommit)
 	}); err != nil {
 		tx.Connection.asyncClose()
-		return operationerror.WithRetry(err, false)
+		return operationerror.WithRetry(normalizeTimeoutError(ctx, err), false)
 	}
 
 	msg, err := tx.Connection.receiveMessage()
@@ -105,7 +105,7 @@ func (tx *FBTransaction) Rollback(ctx context.Context) error {
 		return tx.Connection.client.WriteMessage(&opRollback)
 	}); err != nil {
 		tx.Connection.asyncClose()
-		return operationerror.WithRetry(err, false)
+		return operationerror.WithRetry(normalizeTimeoutError(ctx, err), false)
 	}
 
 	msg, err := tx.Connection.receiveMessage()

@@ -378,7 +378,7 @@ func (h *observedCancelHandler) HandleCancel(ctx context.Context) {
 	close(h.canceled)
 }
 
-func TestQueryExecModeExecCloseWithCanceledContextDeallocatesStatement(t *testing.T) {
+func TestManualTransactionQueryExecModeExecCloseWithCanceledContextDeallocatesStatement(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		waitForCancel  bool
@@ -393,6 +393,8 @@ func TestQueryExecModeExecCloseWithCanceledContextDeallocatesStatement(t *testin
 			connConfig := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
 			connConfig.DefaultQueryExecMode = QueryExecModeExec
 			connConfig.WireCompression = tc.useCompression
+			// Keep the transaction active to check that Close releases its statement.
+			connConfig.Autocommit = false
 			canceled := make(chan struct{})
 			connConfig.BuildContextWatcherHandler = func(conn *fbconn.FbConn) ctxwatch.Handler {
 				return &observedCancelHandler{
@@ -424,7 +426,7 @@ func TestQueryExecModeExecCloseWithCanceledContextDeallocatesStatement(t *testin
 	}
 }
 
-func TestQueryExecModeExecNextWithCanceledContextKeepsConnection(t *testing.T) {
+func TestQueryExecModeExecCanceledNextDiscardsImplicitTransaction(t *testing.T) {
 	connConfig := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
 	connConfig.DefaultQueryExecMode = QueryExecModeExec
 	canceled := make(chan struct{})
@@ -451,8 +453,7 @@ func TestQueryExecModeExecNextWithCanceledContextKeepsConnection(t *testing.T) {
 	require.False(t, rows.Next())
 	require.ErrorIs(t, rows.Err(), context.Canceled)
 	require.False(t, fbconn.SafeToRetry(rows.Err()))
-	require.False(t, conn.fbConn.ActiveTx(), "canceled deferred Execute must roll back the internal transaction")
-	assert.EqualValues(t, 0, countStatementHandlesForSQL(t, conn, sql))
+	require.True(t, conn.IsClosed(), "an unresolved implicit transaction must not reach the next query")
 }
 
 type cancelingErrorValuer struct {

@@ -40,8 +40,10 @@ the connection; closing it does not establish whether commit succeeded.
 
 [SafeToRetry] describes the complete failed call. Errors after SQL may have been
 sent, including commit and resource cleanup errors, cannot authorize repeating
-that SQL. A failed internal autocommit uses a separate bounded context for rollback
-on a usable connection, so the next query cannot inherit its changes.
+that SQL. Implicit commit and rollback use the operation's context, including
+rollback after a statement error. A caller using context.Background() sets no
+deadline for that exchange. An unresolved implicit transaction makes the
+connection unusable.
 
 Low-level event operations such as QueueEvent and CancelEvent use the context provided by the caller while waiting for
 the connection to become available and while waiting for the server response. Passing context.Background() means there

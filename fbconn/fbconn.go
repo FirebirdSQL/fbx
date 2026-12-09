@@ -2854,8 +2854,7 @@ func (rr *ResultReader) SetCallerErr(err error) {
 	}
 }
 
-// cleanupGracePeriod bounds cleanup network calls (e.g. op_free_statement) that
-// must run even after the caller's ctx has been cancelled.
+// cleanupGracePeriod bounds individual network cleanup operations such as op_free_statement.
 const cleanupGracePeriod = 5 * time.Second
 
 // cleanupContext detaches from parent cancellation but preserves Values, with a
@@ -2864,17 +2863,14 @@ func cleanupContext(parent context.Context) (context.Context, context.CancelFunc
 	return context.WithTimeout(context.WithoutCancel(parent), cleanupGracePeriod)
 }
 
-// commitInternalTx rolls back a rejected implicit commit so the next request
-// cannot reuse the failed transaction and commit its changes.
+// commitInternalTx resolves the implicit transaction before it can be reused.
 func (fbConn *FbConn) commitInternalTx(ctx context.Context, tx *FBTransaction) error {
 	err := tx.Commit(ctx)
 	if err == nil {
 		return nil
 	}
-	if !fbConn.IsClosed() {
-		if rbErr := fbConn.rollbackOwnedInternalTx(ctx, tx); rbErr != nil {
-			err = operationerror.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
-		}
+	if rbErr := fbConn.rollbackOwnedInternalTx(ctx, tx); rbErr != nil && !errors.Is(err, rbErr) {
+		err = operationerror.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
 	}
 	return &fbconnError{err: err, safeToRetry: false}
 }
@@ -2898,15 +2894,15 @@ func (fbConn *FbConn) rollbackOwnedInternalTx(ctx context.Context, tx *FBTransac
 	if !fbConn.config.Autocommit || fbConn.explicitTransaction || fbConn.IsClosed() {
 		return nil
 	}
-	cleanupCtx, cancel := cleanupContext(ctx)
-	defer cancel()
-	if err := tx.Rollback(cleanupCtx); err != nil {
-		// A failed rollback leaves the state of the implicit transaction unknown,
-		// so the connection must not be reused even when the error is not fatal.
-		fbConn.asyncClose()
-		return err
+	err := ctx.Err()
+	if err == nil {
+		err = tx.Rollback(ctx)
 	}
-	return nil
+	if err != nil {
+		// The next request must not inherit an unresolved implicit transaction.
+		fbConn.asyncClose()
+	}
+	return err
 }
 
 // Close consumes any remaining result data and returns the command tag or
@@ -2930,10 +2926,8 @@ func (rr *ResultReader) Close() (QueryStatus, error) {
 				if rbErr := rr.fbConn.rollbackInternalTxIfAutocommitOnError(rr.ctx, rr.boundTransaction, rr.err); rbErr != nil {
 					rr.err = operationerror.Join(rr.err, fmt.Errorf("rollback internal tx: %w", rbErr))
 				}
-			} else {
-				if err := rr.fbConn.commitInternalTx(context.Background(), rr.boundTransaction); err != nil {
-					rr.SetCallerErr(err)
-				}
+			} else if err := rr.fbConn.commitInternalTx(rr.ctx, rr.boundTransaction); err != nil {
+				rr.SetCallerErr(err)
 			}
 		}
 	}
