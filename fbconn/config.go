@@ -240,16 +240,12 @@ func isAbsolutePath(path string) bool {
 }
 
 // NetworkAddress converts host and port into network and address suitable for use with net.Dial.
-// If host is an absolute path, it falls back to a local TCP connection using the provided port.
+// An absolute host path identifies a Unix domain socket.
 func NetworkAddress(host string, port uint16) (network, address string) {
 	if isAbsolutePath(host) {
-		network = "tcp"
-		address = net.JoinHostPort("localhost", strconv.Itoa(int(port)))
-	} else {
-		network = "tcp"
-		address = net.JoinHostPort(host, strconv.Itoa(int(port)))
+		return "unix", host
 	}
-	return network, address
+	return "tcp", net.JoinHostPort(host, strconv.Itoa(int(port)))
 }
 
 // ParseConfig builds a *Config from connString.
@@ -266,11 +262,13 @@ func NetworkAddress(host string, port uint16) (network, address string) {
 //
 //	# Keyword/Value
 //	user=sysdba password=masterkey host=localhost port=3050 database=employee.fdb
+//	user=sysdba password=masterkey host=/run/firebird/firebird.sock database=employee
 //	user=sysdba password=masterkey host=localhost port=3050 database=new.fdb create_database=true
 //
 // # URL
 //
 //	firebird://sysdba:masterkey@localhost:3050/employee.fdb
+//	firebird://sysdba:masterkey@/employee?host=/run/firebird/firebird.sock
 //	firebird://sysdba:masterkey@localhost:3050/new.fdb?create_database=true
 //
 // ParseConfig recognizes the following environment variables (and their equivalents in the connection string):
