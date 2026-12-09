@@ -221,6 +221,37 @@ func TestRejectedCommitRollbackWithBackground(t *testing.T) {
 	})
 }
 
+func TestResultReaderReleasesStatementWithBackground(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, tx, peer := retryTestTransaction(t)
+		require.NoError(t, peer.SetDeadline(time.Now().Add(time.Minute)))
+		require.NoError(t, conn.lock())
+		rr := &ResultReader{
+			fbConn:           conn,
+			ctx:              context.Background(),
+			boundTransaction: tx,
+			ownsStatement:    &Statement{conn: conn, Description: &StatementDescription{StatementHandle: 42}},
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := rr.Close()
+			done <- err
+		}()
+
+		r, w := fbproto.NewXDRReader(peer), fbproto.NewXDRWriter(peer)
+		require.NoError(t, retryTestRequest(r, fbproto.Op_free_statement))
+		time.Sleep(10 * time.Second) // Hold the final word of the write past the old timeout in virtual time.
+		option, err := r.ReadInt32()
+		require.NoError(t, err)
+		require.Equal(t, fbproto.DSQL_drop, option)
+		require.NoError(t, retryTestRequest(r, fbproto.Op_commit))
+		require.NoError(t, retryTestResponse(w, 0)) // Deferred FreeStatement response.
+		require.NoError(t, retryTestResponse(w, 0)) // Commit response.
+		require.NoError(t, <-done)
+		require.False(t, conn.ActiveTx())
+	})
+}
+
 func TestResultReaderCancelDuringRollbackAfterStatementError(t *testing.T) {
 	conn, tx, peer := retryTestTransaction(t)
 	ctx, cancel := context.WithCancel(t.Context())

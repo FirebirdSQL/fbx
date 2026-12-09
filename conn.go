@@ -692,6 +692,8 @@ func (c *Conn) Config() *ConnConfig {
 
 // Exec executes sql inside internal transaction. sql can be either a prepared statement name or an SQL string. arguments should be referenced
 // positionally from the sql string as ?.
+// For a single SQL command with a temporary statement, ctx also controls its
+// release. A release error after a successful autocommit cannot undo the commit.
 // Pass one [BatchRows] argument to execute a complete batch with default options.
 // No rows remain queued after Exec returns. In autocommit mode, per-row errors
 // roll back the batch; an explicit transaction remains under caller control.
@@ -770,9 +772,9 @@ optionLoop:
 	invalidateSQL = st.Description.SQL
 	if temporary {
 		defer func() {
-			cleanupCtx, cancel := cleanupContext(ctx)
-			defer cancel()
-			if cleanupErr := st.Deallocate(cleanupCtx); cleanupErr != nil {
+			if cleanupErr := st.Deallocate(ctx); cleanupErr != nil {
+				// Exec owns the only handle that could retry this release.
+				c.die()
 				err = operationerror.Join(err, cleanupErr)
 			}
 		}()

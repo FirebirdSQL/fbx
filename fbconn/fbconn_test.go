@@ -2079,6 +2079,22 @@ func GetSSLPassword(ctx context.Context) string {
 	return connString
 }
 
+// Give the caller ownership of the statement and transaction so the request
+// deadline in these tests applies to execution, including the first fetch.
+func prepareWatcherStatement(t *testing.T, conn *fbconn.FbConn, sql string) (*fbconn.Statement, func()) {
+	t.Helper()
+	tx, err := conn.StartTransaction(t.Context())
+	require.NoError(t, err)
+	st, err := conn.PrepareTx(t.Context(), tx, sql)
+	require.NoError(t, err)
+	return st, func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		assert.NoError(t, st.Deallocate(ctx))
+		assert.NoError(t, tx.Rollback(ctx))
+	}
+}
+
 func TestDeadlineContextWatcherHandler(t *testing.T) {
 	t.Run("DeadlineExceeded with zero DeadlineDelay", func(t *testing.T) {
 		config, err := fbconn.ParseConfig(os.Getenv("FBX_TEST_DATABASE"))
@@ -2123,11 +2139,15 @@ func TestDeadlineContextWatcherHandler(t *testing.T) {
 		_, err = fbConn.Exec(setupCtx, "recreate function fbsleep (delay float not null) returns float external name 'fbxci!fbsleep' engine udr;").Close()
 		require.NoError(t, err)
 
+		st, release := prepareWatcherStatement(t, fbConn, "select 1, fbsleep(0.250) from rdb$database")
+		defer release()
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		defer cancel()
 
-		res := fbConn.Exec(ctx, "select 1, fbsleep(0.250) from rdb$database").Read()
+		res := st.Exec(ctx, nil).Read()
+		require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
 		require.NoError(t, res.Err)
+		require.Len(t, res.Rows, 1)
 
 		ensureConnValid(t, fbConn)
 	})
@@ -2160,13 +2180,16 @@ func TestCancelRequestContextWatcherHandler(t *testing.T) {
 		require.NoError(t, err)
 		defer closeConn(t, fbConn)
 
+		st, release := prepareWatcherStatement(t, fbConn, "select 1, fbsleep(3) from rdb$database")
+		defer release()
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
 
-		res := fbConn.Exec(ctx, "select 1, fbsleep(3) from rdb$database").Read()
-		require.Error(t, res.Err)
+		res := st.Exec(ctx, nil).Read()
+		require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
 		var fbErr *fbconn.FbError
 		require.ErrorAs(t, res.Err, &fbErr)
+		require.Equal(t, "HY008", fbErr.Code)
 
 		ensureConnValid(t, fbConn)
 	})
@@ -2187,11 +2210,15 @@ func TestCancelRequestContextWatcherHandler(t *testing.T) {
 		require.NoError(t, err)
 		defer closeConn(t, fbConn)
 
+		st, release := prepareWatcherStatement(t, fbConn, "select 1, fbsleep(0.250) from rdb$database")
+		defer release()
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		defer cancel()
 
-		res := fbConn.Exec(ctx, "select 1, fbsleep(0.250) from rdb$database").Read()
+		res := st.Exec(ctx, nil).Read()
+		require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
 		require.NoError(t, res.Err)
+		require.Len(t, res.Rows, 1)
 
 		ensureConnValid(t, fbConn)
 	})
@@ -2237,12 +2264,7 @@ func TestCancelRequestContextWatcherHandler(t *testing.T) {
 		require.NoError(t, err)
 		defer closeConn(t, fbConn)
 
-		for i := 0; i < 20; i++ {
-			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Millisecond)
-			fbConn.Exec(ctx, "select 1, fbsleep(0.010) from rdb$database").Read()
-			cancel()
-			ensureConnValid(t, fbConn)
-		}
+		checkLateWatcherCancel(t, fbConn)
 	})
 
 	for i := 0; i < 10; i++ {
@@ -2264,15 +2286,29 @@ func TestCancelRequestContextWatcherHandler(t *testing.T) {
 			require.NoError(t, err)
 			defer closeConn(t, fbConn)
 
-			for i := 0; i < 20; i++ {
-				func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 4*time.Millisecond)
-					defer cancel()
-					fbConn.Exec(ctx, "select 1, fbsleep(0.010) from rdb$database").Read()
-					ensureConnValid(t, fbConn)
-				}()
-			}
+			checkLateWatcherCancel(t, fbConn)
 		})
+	}
+}
+
+func checkLateWatcherCancel(t *testing.T, conn *fbconn.FbConn) {
+	t.Helper()
+	st, release := prepareWatcherStatement(t, conn, "select 1, fbsleep(0.010) from rdb$database")
+	defer release()
+	for range 20 {
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Millisecond)
+		res := st.Exec(ctx, nil).Read()
+		cancel()
+		switch {
+		case res.Err == nil:
+			require.Len(t, res.Rows, 1)
+		case !errors.Is(res.Err, context.DeadlineExceeded):
+			var fbErr *fbconn.FbError
+			require.ErrorAs(t, res.Err, &fbErr)
+			require.Equal(t, "HY008", fbErr.Code)
+		}
+		ensureConnValid(t, conn)
+		require.NoError(t, st.CloseCursor(t.Context()))
 	}
 }
 
@@ -2630,4 +2666,44 @@ func TestRollbackInternalTxOnResultReaderCloseErrorAutocommit(t *testing.T) {
 
 	assert.Equal(t, 0, activeTxCountOnServer(t, subjectID),
 		"server-side: no leaked tx after fetch-time error and Close")
+}
+
+func TestExecParamsTxCanceledAfterStatementError(t *testing.T) {
+	connString := os.Getenv("FBX_TEST_DATABASE")
+	if connString == "" {
+		t.Skip("FBX_TEST_DATABASE is not set")
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 15*time.Second)
+	defer stop()
+	requestCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	config, err := fbconn.ParseConfig(connString)
+	require.NoError(t, err)
+	config.OnFbError = func(_ *fbconn.FbConn, _ *fbconn.FbError) bool {
+		cancel()
+		return true
+	}
+
+	conn, err := fbconn.ConnectConfig(ctx, config)
+	require.NoError(t, err)
+	defer closeConn(t, conn)
+	tx, err := conn.StartTransaction(ctx)
+	require.NoError(t, err)
+	var trace strings.Builder
+	conn.Client().Trace(&trace, fbproto.TracerOptions{SuppressTimestamps: true})
+	defer conn.Client().Untrace()
+
+	const sql = "execute block (divisor integer = ?) as declare v integer; begin v = 1 / divisor; end"
+	rr := conn.ExecParamsTx(requestCtx, tx, sql, [][]byte{{0, 0, 0, 0}})
+	require.ErrorIs(t, requestCtx.Err(), context.Canceled, "Execute must have failed before returning the reader")
+	_, err = rr.Close()
+	var fbErr *fbconn.FbError
+	require.ErrorAs(t, err, &fbErr)
+	require.Contains(t, fbErr.GdsCodes, fbproto.Isc_exception_integer_divide_by_zero)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.False(t, fbconn.SafeToRetry(err))
+	assert.True(t, conn.IsClosed())
+	assert.Contains(t, trace.String(), "C\tExecute ")
+	assert.NotContains(t, trace.String(), "C\tFreeStatement\n")
 }

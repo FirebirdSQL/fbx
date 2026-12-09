@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/firebirdsql/fbx/fbconn"
 	"github.com/firebirdsql/fbx/fbconn/ctxwatch"
+	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/firebirdsql/fbx/internal/stmtcache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -686,4 +688,66 @@ func TestExecTraceEndsWhenInvalidatedStatementDeallocateFails(t *testing.T) {
 	// Deallocation failed before RemoveInvalidated, so the new statement was not prepared.
 	require.Same(t, st, conn.statementCache.GetInvalidatedBySQL(cachedSQL))
 	require.Nil(t, conn.statementCache.Get(notCachedSQL))
+}
+
+func TestExecCancelAfterCommitBeforeStatementDeallocation(t *testing.T) {
+	connString := os.Getenv("FBX_TEST_DATABASE")
+	if connString == "" {
+		t.Skip("FBX_TEST_DATABASE is not set")
+	}
+	config := mustParseConfig(t, connString)
+	config.Autocommit = true
+	config.DefaultQueryExecMode = QueryExecModeExec
+	const sql = "execute block as declare v integer; begin v = 1; end"
+
+	for _, name := range []string{"temporary", "named"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(t.Context(), 15*time.Second)
+			defer stop()
+			conn := mustConnect(t, config)
+			defer func() { require.NoError(t, conn.Close(ctx)) }()
+
+			query := sql
+			if name == "named" {
+				query = "noop"
+				_, err := conn.Prepare(ctx, query, sql)
+				require.NoError(t, err)
+			}
+
+			requestCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			var commitSent bool
+			var frees int
+			client := conn.FbConn().Client()
+			client.Trace(cleanupTraceFunc(func(p []byte) {
+				line := string(p)
+				switch {
+				case line == "C\tCommit\n":
+					commitSent = true
+				case commitSent && strings.HasPrefix(line, "S\tResponse failure=false"):
+					commitSent = false
+					cancel()
+				case line == "C\tFreeStatement\n":
+					frees++
+				}
+			}), fbproto.TracerOptions{SuppressTimestamps: true})
+			defer client.Untrace()
+
+			_, err := conn.Exec(requestCtx, query)
+			require.ErrorIs(t, requestCtx.Err(), context.Canceled)
+			require.Zero(t, frees)
+			if name == "temporary" {
+				require.ErrorIs(t, err, context.Canceled)
+				require.False(t, fbconn.SafeToRetry(err))
+				require.True(t, conn.IsClosed())
+				return
+			}
+
+			require.NoError(t, err)
+			require.ErrorIs(t, conn.Deallocate(requestCtx, query), context.Canceled)
+			require.Zero(t, frees)
+			require.NoError(t, conn.Deallocate(ctx, query))
+			require.Equal(t, 1, frees)
+		})
+	}
 }

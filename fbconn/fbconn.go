@@ -2047,17 +2047,13 @@ func (fbConn *FbConn) ExecParamsTx(ctx context.Context, tx *FBTransaction, sql s
 	}
 
 	rr := st.Exec(ctx, paramValues)
+	rr.ownsStatement = st
 	if rr.err != nil {
-		cleanupCtx, cancel := cleanupContext(ctx)
-		rr.err = operationerror.Join(rr.err, st.Deallocate(cleanupCtx))
-		cancel()
-
+		rr.releaseOwnedStatement()
 		if rbErr := fbConn.rollbackInternalTxIfAutocommitOnError(ctx, tx, rr.err); rbErr != nil {
 			rr.err = operationerror.Join(rr.err, fmt.Errorf("rollback internal tx: %w", rbErr))
 		}
-		return rr
 	}
-	rr.ownsStatement = st
 	return rr
 }
 
@@ -2905,21 +2901,28 @@ func (fbConn *FbConn) rollbackOwnedInternalTx(ctx context.Context, tx *FBTransac
 	return err
 }
 
-// Close consumes any remaining result data and returns the command tag or
-// error.
+func (rr *ResultReader) releaseOwnedStatement() {
+	if rr.ownsStatement == nil {
+		return
+	}
+	if err := rr.ownsStatement.Deallocate(rr.ctx); err != nil {
+		// ExecParams does not give the caller a statement to release later.
+		rr.fbConn.asyncClose()
+		rr.err = operationerror.Join(rr.err, err)
+	}
+	rr.ownsStatement = nil
+}
+
+// Close consumes any remaining result data and returns the command tag or error.
+// For ExecParams and ExecParamsTx, it releases the temporary statement using
+// the request context before committing an implicit transaction in autocommit mode.
 func (rr *ResultReader) Close() (QueryStatus, error) {
 	if !rr.closed {
 		_, _ = rr.closeWithoutCommit()
 		rr.fbConn.contextWatcher.Unwatch()
 		rr.fbConn.unlock()
 
-		if rr.ownsStatement != nil && !rr.ownsStatement.closed {
-			ctx, cancel := cleanupContext(rr.ctx)
-			if dErr := rr.ownsStatement.Deallocate(ctx); dErr != nil {
-				rr.err = operationerror.Join(rr.err, dErr)
-			}
-			cancel()
-		}
+		rr.releaseOwnedStatement()
 
 		if rr.boundTransaction != nil && !rr.boundTransaction.Closed && rr.boundTransaction == rr.fbConn.internalTransaction && rr.fbConn.config.Autocommit && !rr.fbConn.explicitTransaction {
 			if rr.err != nil {

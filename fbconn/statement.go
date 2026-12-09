@@ -471,22 +471,22 @@ func (st *Statement) internalClose(ctx context.Context, closeOption int) error {
 		defer st.conn.contextWatcher.Unwatch()
 	}
 
-	if err = st.conn.client.WriteMessage(&fbproto.OpFreeStatement{StatementHandle: st.Description.StatementHandle, Option: closeOption}); err != nil {
-		st.conn.asyncClose()
-		return err
-	}
-
-	if closeOption == fbproto.DSQL_drop {
-		if err = st.conn.flushWithPotentialWriteReadDeadlock(); err != nil {
-			st.conn.asyncClose()
-			st.cursorTransaction = nil
-			st.closed = true
+	err = st.conn.withWriteLock(func() error {
+		if err := st.conn.client.WriteMessage(&fbproto.OpFreeStatement{StatementHandle: st.Description.StatementHandle, Option: closeOption}); err != nil {
 			return err
 		}
+		st.cursorTransaction = nil
+		if closeOption == fbproto.DSQL_drop {
+			st.closed = true
+			return st.conn.flushWithPotentialWriteReadDeadlockLocked()
+		}
+		return nil
+	})
+	if err != nil {
+		st.conn.asyncClose()
+		return normalizeTimeoutError(ctx, err)
 	}
 
-	st.cursorTransaction = nil
-	st.closed = closeOption == fbproto.DSQL_drop
 	if st.closed {
 		delete(st.conn.activeStatements, st)
 	}
