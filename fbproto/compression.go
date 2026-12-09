@@ -4,6 +4,7 @@ import (
 	"compress/zlib"
 	"io"
 	"net"
+	"reflect"
 	"sync"
 )
 
@@ -39,8 +40,10 @@ type compressionStream struct {
 	readDone chan struct{}
 	dirty    bool
 
-	compressor   *zlib.Writer
-	decompressor io.ReadCloser
+	decoded             *decodedBuffer
+	compressor          *zlib.Writer
+	decompressor        *zlibReader
+	inflaterMayHaveMore bool
 }
 
 func newCompressionStream(
@@ -66,6 +69,39 @@ func (c *Client) CompressionEnabled() bool {
 		return false
 	}
 	return c.compression != nil && c.compression.isEnabled()
+}
+
+// BufferReads enables read-ahead on an encrypted or compressed stream. Call it
+// after attach, once encryption and compression negotiation is complete.
+// On encrypted-only streams, read-ahead requires a pointer reader so Rebind
+// can identify which transport owns a pending read error.
+func (c *Client) BufferReads() {
+	s := c.compression
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.decoded == nil && !s.closed && (c.codec != nil || s.enabled) {
+		s.decoded = new(decodedBuffer)
+		if !s.enabled {
+			s.decoded.bindRaw(c.reader)
+		}
+	}
+}
+
+// HasBufferedData reports whether a protocol read is buffered or the inflater
+// may still have data from a previous read.
+func (c *Client) HasBufferedData() bool {
+	s := c.compression
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.closed {
+		return false
+	}
+	// The active zlib reader consumes its input outside stateMu.
+	if s.reading {
+		return true
+	}
+	return (s.decoded != nil && len(s.decoded.unread) > 0) ||
+		s.inflaterMayHaveMore || (s.decompressor != nil && s.decompressor.input.Buffered() > 0)
 }
 
 func (c *Client) flushCompression() error {
@@ -130,7 +166,7 @@ func (s *compressionStream) isEnabled() bool {
 	return s.enabled
 }
 
-func (s *compressionStream) read(buf []byte) (n int, err error) {
+func (s *compressionStream) read(buf []byte) (int, error) {
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
 
@@ -139,20 +175,45 @@ func (s *compressionStream) read(buf []byte) (n int, err error) {
 		s.stateMu.Unlock()
 		return 0, net.ErrClosed
 	}
-	if !s.enabled {
+	decoded := s.decoded
+	if len(buf) == 0 && (s.enabled || decoded != nil) {
 		s.stateMu.Unlock()
-		return s.readTransport(buf)
+		return 0, nil
+	}
+	var finalBytes int
+	if decoded != nil && len(decoded.unread) != 0 {
+		n, err := decoded.take(buf)
+		// Small reads can skip the zlib EOF check until the window is drained.
+		if len(decoded.unread) != 0 || !s.enabled || err != io.EOF {
+			s.stateMu.Unlock()
+			return n, err
+		}
+		finalBytes = n
+	}
+	if !s.enabled {
+		readAhead := decoded != nil && decoded.rawSource != nil
+		s.stateMu.Unlock()
+		if !readAhead {
+			return s.readTransport(buf)
+		}
+		return s.readFrom(s.readTransport, decoded, buf)
 	}
 
 	s.reading = true
-	decompressor := s.decompressor
 	s.stateMu.Unlock()
-	defer s.finishRead()
+	return s.readCompressed(decoded, buf, finalBytes)
+}
 
+func (s *compressionStream) readCompressed(decoded *decodedBuffer, buf []byte, finalBytes int) (int, error) {
+	defer s.finishRead()
+	decompressor := s.decompressor
+	if finalBytes > 0 {
+		return finalBytes, decompressor.finish()
+	}
 	if decompressor == nil {
-		// zlib.NewReader consumes the stream header, so delay it until the
-		// server is expected to have sent compressed data.
-		decompressor, err = zlib.NewReader(s.readTransport)
+		// Read the header only once the server is expected to have sent it.
+		var err error
+		decompressor, err = newZlibReader(s.readTransport)
 		if err != nil {
 			return 0, err
 		}
@@ -165,7 +226,59 @@ func (s *compressionStream) read(buf []byte) (n int, err error) {
 			return 0, net.ErrClosed
 		}
 	}
-	return decompressor.Read(buf)
+	n, err := s.readFrom(decompressor, decoded, buf)
+	if err == io.EOF {
+		err = decompressor.finish()
+	}
+	return n, err
+}
+
+type decodedBuffer struct {
+	data      [8192]byte
+	unread    []byte
+	err       error
+	rawSource io.Reader
+}
+
+func (b *decodedBuffer) bindRaw(r io.Reader) {
+	if reflect.ValueOf(r).Kind() != reflect.Pointer {
+		r = nil
+	}
+	if b.rawSource != r {
+		b.rawSource = r
+		b.err = nil
+	}
+}
+
+// take returns the source error with the last bytes from that read.
+func (b *decodedBuffer) take(dst []byte) (int, error) {
+	n := copy(dst, b.unread)
+	b.unread = b.unread[n:]
+	if len(b.unread) > 0 {
+		return n, nil
+	}
+	err := b.err
+	b.err = nil
+	return n, err
+}
+
+func (s *compressionStream) readFrom(r io.Reader, decoded *decodedBuffer, dst []byte) (int, error) {
+	buf := dst
+	refill := decoded != nil && len(dst) < len(decoded.data)
+	if refill {
+		buf = decoded.data[:]
+	}
+	n, err := r.Read(buf)
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	// A full read can leave decoded bytes inside flate even when its input is empty.
+	s.inflaterMayHaveMore = s.reading && n > 0 && n == len(buf) && err == nil
+	if !refill {
+		return n, err
+	}
+	decoded.unread = decoded.data[:n]
+	decoded.err = err
+	return decoded.take(dst)
 }
 
 func (s *compressionStream) finishRead() {
@@ -261,9 +374,10 @@ func (s *compressionStream) close() error {
 	s.compressor = nil
 	s.enabled = false
 	s.closed = true
+	s.decoded = nil
 	s.dirty = false
 
-	var decompressor io.ReadCloser
+	var decompressor *zlibReader
 	if !s.reading {
 		decompressor = s.decompressor
 		s.decompressor = nil
