@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -316,41 +317,39 @@ func (n Numeric) numberTextBytes() []byte {
 	if n.Int.Sign() == 0 && n.Exp >= 0 {
 		return []byte("0")
 	}
-
-	intStr := n.Int.String()
-
-	buf := &bytes.Buffer{}
-
-	if len(intStr) > 0 && intStr[:1] == "-" {
-		intStr = intStr[1:]
-		buf.WriteByte('-')
-	}
-
 	exp := int64(n.Exp)
-	if exp > 0 {
-		buf.WriteString(intStr)
-		for i := int64(0); i < exp; i++ {
-			buf.WriteByte('0')
+
+	buf := n.Int.Append(nil, 10)
+	if exp >= 0 {
+		if exp == 0 {
+			return buf
 		}
-	} else if exp < 0 {
-		if int64(len(intStr)) <= -exp {
-			buf.WriteString("0.")
-			leadingZeros := -exp - int64(len(intStr))
-			for i := int64(0); i < leadingZeros; i++ {
-				buf.WriteByte('0')
-			}
-			buf.WriteString(intStr)
-		} else if int64(len(intStr)) > -exp {
-			dpPos := int64(len(intStr)) + exp
-			buf.WriteString(intStr[:dpPos])
-			buf.WriteByte('.')
-			buf.WriteString(intStr[dpPos:])
+		buf = slices.Grow(buf, int(exp))
+		for range exp {
+			buf = append(buf, '0')
 		}
 	} else {
-		buf.WriteString(intStr)
+		isNegative := n.Int.Sign() < 0
+		signLen := 0
+		if isNegative {
+			signLen = 1
+		}
+		digitCount := int64(len(buf) - signLen)
+		if digitCount >= -exp {
+			if digitCount == -exp {
+				return slices.Insert(buf, signLen, '0', '.')
+			} else {
+				index := len(buf) + int(exp)
+				return slices.Insert(buf, int(index), '.')
+			}
+		} else {
+			for range -exp - digitCount {
+				buf = slices.Insert(buf, signLen, '0')
+			}
+			return slices.Insert(buf, signLen, '0', '.')
+		}
 	}
-
-	return buf.Bytes()
+	return buf
 }
 
 // NumericCodec encodes and decodes Firebird NUMERIC and DECIMAL values.
