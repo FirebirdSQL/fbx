@@ -19,16 +19,18 @@ type Encoding struct {
 
 type utf8TextDecoder struct{ transform.Transformer }
 
+// The UTF-8 transformer in x/text is stateless. Share its marker while keeping
+// each Decoder independently replaceable.
+var utf8TextTransformer = &utf8TextDecoder{unicode.UTF8.NewDecoder().Transformer}
+
 func newUTF8TextDecoder() *encoding.Decoder {
-	decoder := unicode.UTF8.NewDecoder()
-	decoder.Transformer = utf8TextDecoder{decoder.Transformer}
-	return decoder
+	return &encoding.Decoder{Transformer: utf8TextTransformer}
 }
 
 // DecodeString decodes a complete text value using the configured decoder.
 func (e *Encoding) DecodeString(src []byte) (string, error) {
 	// Identify the transformer so a caller-supplied decoder is still used.
-	if _, ok := e.Decoder.Transformer.(utf8TextDecoder); ok && utf8.Valid(src) {
+	if e.Decoder.Transformer == utf8TextTransformer && utf8.Valid(src) {
 		return string(src), nil
 	}
 	decoded, err := e.Decoder.Bytes(src)
