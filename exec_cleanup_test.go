@@ -272,8 +272,8 @@ func TestExecCanceledWhileFreeingTemporaryStatement(t *testing.T) {
 			cfg := config.Copy()
 			cfg.WireCompression = false
 			pipe, peer := net.Pipe()
-			defer pipe.Close()
-			defer peer.Close()
+			defer func() { _ = pipe.Close() }()
+			defer func() { _ = peer.Close() }()
 			wire := &partialStatementWrite{pipe: pipe}
 			dial := cfg.DialFunc
 			cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {

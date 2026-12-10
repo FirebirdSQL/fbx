@@ -751,7 +751,7 @@ func TestPreparedTxExecInterruptsBlockedUpdate(t *testing.T) {
 			defer stop()
 			lock, err := locker.Begin(ctx)
 			require.NoError(t, err)
-			defer lock.Rollback(ctx)
+			defer func() { _ = lock.Rollback(ctx) }()
 			_, err = lock.Exec(ctx, "update "+table+" set v=1 where id=2")
 			require.NoError(t, err)
 

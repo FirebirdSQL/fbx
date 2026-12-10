@@ -1351,11 +1351,11 @@ func TestPoolReplacesCanceledTxBeforeOldReply(t *testing.T) {
 		}
 		client, proxy := net.Pipe()
 		go func() {
-			defer server.Close()
+			defer func() { _ = server.Close() }()
 			_, _ = io.Copy(server, proxy)
 		}()
 		go func() {
-			defer proxy.Close()
+			defer func() { _ = proxy.Close() }()
 			_, _ = io.Copy(replyWriter(func(p []byte) (int, error) {
 				if holdReply.CompareAndSwap(true, false) {
 					cancelExec()
