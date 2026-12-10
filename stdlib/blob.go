@@ -98,11 +98,7 @@ func (b Blob) Text() (string, error) {
 	if b.encoding == nil {
 		return string(data), nil
 	}
-	decoded, err := b.encoding.Decoder.Bytes(data)
-	if err != nil {
-		return "", err
-	}
-	return string(decoded), nil
+	return b.encoding.DecodeString(data)
 }
 
 // Seek forwards seek requests when the underlying reader supports io.Seeker.

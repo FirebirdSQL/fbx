@@ -2,6 +2,7 @@ package fbtype_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/firebirdsql/fbx"
@@ -16,6 +17,29 @@ type someFmtStringer struct{}
 type emptyFmtStringer struct{}
 
 const utf8CharsetID = 4
+
+func BenchmarkTextCodecVarcharUTF8(b *testing.B) {
+	const mixedUTF8 = "hello 漢 🙂"
+
+	for _, tc := range []struct{ name, text string }{
+		{"ASCII", "hello world"},
+		{"Mixed", mixedUTF8},
+		{"LongMixed", strings.Repeat(mixedUTF8+" ", 256)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			src := []byte(tc.text)
+			metadata := fbtype.NewTypeMetadata(fbproto.SQL_TYPE_VARYING, utf8CharsetID, uint32(len(src)), 0)
+			var dst string
+			plan := fbtype.NewMap().PlanScan(metadata, &dst)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := plan.Scan(src, &dst); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 func (someFmtStringer) String() string {
 	return "some fmt.Stringer"
@@ -85,10 +109,28 @@ func TestTextCodecFixedCharDecode(t *testing.T) {
 			want:     "嗨  ",
 		},
 		{
+			name:     "utf8 char repairs malformed sequence and keeps padding",
+			metadata: fbtype.NewTypeMetadata(fbproto.SQL_TYPE_TEXT, utf8CharsetID, 12, 0),
+			src:      []byte("a\xe2\x82         "),
+			want:     "a\uFFFD ",
+		},
+		{
 			name:     "varchar uses actual length",
 			metadata: fbtype.NewTypeMetadata(fbproto.SQL_TYPE_VARYING, utf8CharsetID, 12, 0),
 			src:      []byte("嗨"),
 			want:     "嗨",
+		},
+		{
+			name:     "utf8 varchar repairs truncated sequence",
+			metadata: fbtype.NewTypeMetadata(fbproto.SQL_TYPE_VARYING, utf8CharsetID, 12, 0),
+			src:      []byte("a\xe2\x82"),
+			want:     "a�",
+		},
+		{
+			name:     "none varchar preserves invalid utf8 bytes",
+			metadata: fbtype.NewTypeMetadata(fbproto.SQL_TYPE_VARYING, fbproto.CS_NONE, 3, 0),
+			src:      []byte("a\xe2\x82"),
+			want:     "a\xe2\x82",
 		},
 	}
 

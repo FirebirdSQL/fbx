@@ -2,9 +2,11 @@ package fbproto
 
 import (
 	"fmt"
+	"unicode/utf8"
 
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 )
 
 type Encoding struct {
@@ -13,6 +15,29 @@ type Encoding struct {
 	Decoder         *encoding.Decoder
 	MaxBytesPerChar uint32
 	CharacterSetId  int32
+}
+
+type utf8TextDecoder struct{ transform.Transformer }
+
+// The UTF-8 transformer in x/text is stateless. Share its marker while keeping
+// each Decoder independently replaceable.
+var utf8TextTransformer = &utf8TextDecoder{unicode.UTF8.NewDecoder().Transformer}
+
+func newUTF8TextDecoder() *encoding.Decoder {
+	return &encoding.Decoder{Transformer: utf8TextTransformer}
+}
+
+// DecodeString decodes a complete text value using the configured decoder.
+func (e *Encoding) DecodeString(src []byte) (string, error) {
+	// Identify the transformer so a caller-supplied decoder is still used.
+	if e.Decoder.Transformer == utf8TextTransformer && utf8.Valid(src) {
+		return string(src), nil
+	}
+	decoded, err := e.Decoder.Bytes(src)
+	if err != nil {
+		return "", err
+	}
+	return string(decoded), nil
 }
 
 type DummyTranscoder struct {
@@ -81,12 +106,12 @@ func NewEncoding(charset string) (*Encoding, error) {
 		e.CharacterSetId = 2
 	case "UNICODE_FSS":
 		e.Encoder = unicode.UTF8.NewEncoder()
-		e.Decoder = unicode.UTF8.NewDecoder()
+		e.Decoder = newUTF8TextDecoder()
 		e.MaxBytesPerChar = 3
 		e.CharacterSetId = 3
 	case "UTF8", "CS_dynamic":
 		e.Encoder = unicode.UTF8.NewEncoder()
-		e.Decoder = unicode.UTF8.NewDecoder()
+		e.Decoder = newUTF8TextDecoder()
 		e.MaxBytesPerChar = 4
 		e.CharacterSetId = 4
 	//case "SJIS_0208":

@@ -386,11 +386,11 @@ func decodeFBString(src []byte, varying bool, length uint32, enc *fbproto.Encodi
 	}
 
 	if varying {
-		buf, err := enc.Decoder.Bytes(src)
+		decoded, err := enc.DecodeString(src)
 		if err != nil {
 			return err
 		}
-		*dst = string(buf)
+		*dst = decoded
 		return nil
 	}
 
@@ -401,12 +401,11 @@ func decodeFBString(src []byte, varying bool, length uint32, enc *fbproto.Encodi
 	// Array elements may include XDR alignment bytes after the fixed value.
 	// Decode only the length declared by the server.
 	fixedSrc := src[:int(length)]
-	buf, err := enc.Decoder.Bytes(fixedSrc)
+	tmpStr, err := enc.DecodeString(fixedSrc)
 	if err != nil {
 		return err
 	}
 
-	tmpStr := string(buf)
 	maxBytesPerChar := enc.MaxBytesPerChar
 	if maxBytesPerChar == 0 {
 		return fmt.Errorf("invalid maximum bytes per character for charset %s: 0", enc.Charset)
