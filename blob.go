@@ -357,7 +357,7 @@ func (b *blob) GetString(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if b.config.subType == fbproto.BLOB_SUB_TYPE_TEXT && b.config.encoding != nil {
-		return b.config.encoding.Decoder.String(string(data))
+		return b.config.encoding.DecodeString(data)
 	}
 	return string(data), nil
 }
