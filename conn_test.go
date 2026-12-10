@@ -329,7 +329,7 @@ func TestParseConfigCreateDatabase(t *testing.T) {
 	config, err := fbx.ParseConfig("user=ivan password=secret host=localhost port=3050 database=new.fdb create_database=true")
 	require.NoError(t, err)
 	assert.True(t, config.CreateDatabase)
-	assert.Empty(t, config.RuntimeParams["create_database"])
+	assert.Empty(t, config.AdditionalParams["create_database"])
 }
 
 func TestParseConfigWireCompression(t *testing.T) {
@@ -381,7 +381,7 @@ func TestParseConfigExtractsStatementCacheOptions(t *testing.T) {
 	config, err = fbx.ParseConfig("fetch_batch_size=42")
 	require.NoError(t, err)
 	require.EqualValues(t, 42, config.FetchBatchSize)
-	require.Empty(t, config.RuntimeParams["fetch_batch_size"])
+	require.Empty(t, config.AdditionalParams["fetch_batch_size"])
 }
 
 func TestParseConfigExtractsDefaultQueryExecMode(t *testing.T) {
@@ -398,7 +398,7 @@ func TestParseConfigExtractsDefaultQueryExecMode(t *testing.T) {
 		config, err := fbx.ParseConfig(tt.connString)
 		require.NoError(t, err)
 		require.Equalf(t, tt.defaultQueryExecMode, config.DefaultQueryExecMode, "connString: `%s`", tt.connString)
-		require.Empty(t, config.RuntimeParams["default_query_exec_mode"])
+		require.Empty(t, config.AdditionalParams["default_query_exec_mode"])
 	}
 }
 
@@ -415,7 +415,7 @@ func TestParseConfigBatchInsertPendingSize(t *testing.T) {
 		config, err := fbx.ParseConfig(tt.connString)
 		require.NoError(t, err)
 		require.Equal(t, tt.want, config.BatchInsertPendingSize)
-		require.NotContains(t, config.RuntimeParams, "batch_insert_pending_size")
+		require.NotContains(t, config.AdditionalParams, "batch_insert_pending_size")
 	}
 }
 
@@ -1383,7 +1383,7 @@ func TestConnectWithTimezone(t *testing.T) {
 	}
 
 	for i, tzExpected := range timezoneList {
-		config.RuntimeParams["timezone"] = tzExpected
+		config.AdditionalParams["timezone"] = tzExpected
 		conn, err := fbx.ConnectConfig(ctx, config)
 		require.NoError(t, err, i)
 		require.NotNil(t, conn, i)

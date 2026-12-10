@@ -56,6 +56,15 @@ func TestParseConfig(t *testing.T) {
 	defaultUser := getDefaultUser(t)
 	defaultPort := getDefaultPort(t)
 
+	appname, err := os.Executable()
+	if err == nil {
+		if len(appname) > 255 {
+			appname = appname[:255]
+		}
+	} else {
+		appname = "fbx"
+	}
+
 	tests := []struct {
 		name       string
 		connString string
@@ -65,300 +74,319 @@ func TestParseConfig(t *testing.T) {
 			name:       "simple url",
 			connString: "firebird://ivan:secret@localhost:3050/mydb",
 			config: &fbconn.Config{
-				User:          "ivan",
-				Password:      "secret",
-				Host:          "localhost",
-				Port:          3050,
-				Database:      "mydb",
-				RuntimeParams: map[string]string{},
+				User:             "ivan",
+				Password:         "secret",
+				Host:             "localhost",
+				Port:             3050,
+				Database:         "mydb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "database url everything",
 			connString: "firebird://ivan:secret@localhost:3050/mydb?application_name=fbxtest&search_path=myschema&connect_timeout=5",
 			config: &fbconn.Config{
-				User:           "ivan",
-				Password:       "secret",
-				Host:           "localhost",
-				Port:           3050,
-				Database:       "mydb",
-				ConnectTimeout: 5 * time.Second,
-				RuntimeParams: map[string]string{
-					"application_name": "fbxtest",
-					"search_path":      "myschema",
-				},
+				User:             "ivan",
+				Password:         "secret",
+				Host:             "localhost",
+				Port:             3050,
+				Database:         "mydb",
+				ConnectTimeout:   5 * time.Second,
+				ApplicationName:  "fbxtest",
+				AdditionalParams: map[string]string{"search_path": "myschema"},
 			},
 		},
 		{
 			name:       "database url fetch batch size",
 			connString: "firebird://ivan:secret@localhost:3050/mydb?fetch_batch_size=123",
 			config: &fbconn.Config{
-				User:           "ivan",
-				Password:       "secret",
-				Host:           "localhost",
-				Port:           3050,
-				Database:       "mydb",
-				FetchBatchSize: 123,
-				RuntimeParams:  map[string]string{},
+				User:             "ivan",
+				Password:         "secret",
+				Host:             "localhost",
+				Port:             3050,
+				Database:         "mydb",
+				FetchBatchSize:   123,
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "database url create database",
 			connString: "firebird://ivan:secret@localhost:3050/mydb?create_database=true",
 			config: &fbconn.Config{
-				User:           "ivan",
-				Password:       "secret",
-				Host:           "localhost",
-				Port:           3050,
-				Database:       "mydb",
-				CreateDatabase: true,
-				RuntimeParams:  map[string]string{},
+				User:             "ivan",
+				Password:         "secret",
+				Host:             "localhost",
+				Port:             3050,
+				Database:         "mydb",
+				CreateDatabase:   true,
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "database url missing password",
 			connString: "firebird://ivan@localhost:3050/mydb",
 			config: &fbconn.Config{
-				User:          "ivan",
-				Host:          "localhost",
-				Port:          3050,
-				Database:      "mydb",
-				RuntimeParams: map[string]string{},
+				User:             "ivan",
+				Host:             "localhost",
+				Port:             3050,
+				Database:         "mydb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "database url custom auth plugin list",
 			connString: "firebird://ivan:secret@localhost:3050/mydb?auth_plugin_list=Srp,Legacy_Auth",
 			config: &fbconn.Config{
-				User:           "ivan",
-				Password:       "secret",
-				Host:           "localhost",
-				Port:           3050,
-				Database:       "mydb",
-				RuntimeParams:  map[string]string{},
-				AuthPluginList: []string{"Srp", "Legacy_Auth"},
+				User:             "ivan",
+				Password:         "secret",
+				Host:             "localhost",
+				Port:             3050,
+				Database:         "mydb",
+				AdditionalParams: map[string]string{},
+				ApplicationName:  appname,
+				AuthPluginList:   []string{"Srp", "Legacy_Auth"},
 			},
 		},
 		{
 			name:       "database url missing user and password",
 			connString: "firebird://localhost:3050/mydb",
 			config: &fbconn.Config{
-				SystemUser:    defaultUser,
-				Host:          "localhost",
-				Port:          3050,
-				Database:      "mydb",
-				RuntimeParams: map[string]string{},
+				SystemUser:       defaultUser,
+				Host:             "localhost",
+				Port:             3050,
+				Database:         "mydb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "database url missing port",
 			connString: "firebird://ivan:secret@localhost:3050/mydb",
 			config: &fbconn.Config{
-				User:          "ivan",
-				Password:      "secret",
-				Host:          "localhost",
-				Port:          3050,
-				Database:      "mydb",
-				RuntimeParams: map[string]string{},
+				User:             "ivan",
+				Password:         "secret",
+				Host:             "localhost",
+				Port:             3050,
+				Database:         "mydb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "database url unix domain socket host",
 			connString: "firebird:///foo?host=/tmp",
 			config: &fbconn.Config{
-				SystemUser:    defaultUser,
-				Host:          "/tmp",
-				Port:          defaultPort,
-				Database:      "foo",
-				RuntimeParams: map[string]string{},
+				SystemUser:       defaultUser,
+				Host:             "/tmp",
+				Port:             defaultPort,
+				Database:         "foo",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "database url unix domain socket host on windows",
 			connString: "firebird:///foo?host=C:\\tmp",
 			config: &fbconn.Config{
-				SystemUser:    defaultUser,
-				Host:          "C:\\tmp",
-				Port:          defaultPort,
-				Database:      "foo",
-				RuntimeParams: map[string]string{},
+				SystemUser:       defaultUser,
+				Host:             "C:\\tmp",
+				Port:             defaultPort,
+				Database:         "foo",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "database url dbname",
 			connString: "firebird://localhost/?dbname=foo",
 			config: &fbconn.Config{
-				SystemUser:    defaultUser,
-				Host:          "localhost",
-				Port:          defaultPort,
-				Database:      "foo",
-				RuntimeParams: map[string]string{},
+				SystemUser:       defaultUser,
+				Host:             "localhost",
+				Port:             defaultPort,
+				Database:         "foo",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "database url firebird protocol",
 			connString: "firebird://ivan@localhost:3050/mydb",
 			config: &fbconn.Config{
-				User:          "ivan",
-				Host:          "localhost",
-				Port:          3050,
-				Database:      "mydb",
-				RuntimeParams: map[string]string{},
+				User:             "ivan",
+				Host:             "localhost",
+				Port:             3050,
+				Database:         "mydb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "database url IPv4 with port",
 			connString: "firebird://ivan@127.0.0.1:3051/mydb",
 			config: &fbconn.Config{
-				User:          "ivan",
-				Host:          "127.0.0.1",
-				Port:          3051,
-				Database:      "mydb",
-				RuntimeParams: map[string]string{},
+				User:             "ivan",
+				Host:             "127.0.0.1",
+				Port:             3051,
+				Database:         "mydb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "database url IPv6 with port",
 			connString: "firebird://ivan@[2001:db8::1]:3051/mydb",
 			config: &fbconn.Config{
-				User:          "ivan",
-				Host:          "2001:db8::1",
-				Port:          3051,
-				Database:      "mydb",
-				RuntimeParams: map[string]string{},
+				User:             "ivan",
+				Host:             "2001:db8::1",
+				Port:             3051,
+				Database:         "mydb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "database url IPv6 no port",
 			connString: "firebird://ivan@[2001:db8::1]/mydb",
 			config: &fbconn.Config{
-				User:          "ivan",
-				Host:          "2001:db8::1",
-				Port:          defaultPort,
-				Database:      "mydb",
-				RuntimeParams: map[string]string{},
+				User:             "ivan",
+				Host:             "2001:db8::1",
+				Port:             defaultPort,
+				Database:         "mydb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "Key/value everything",
 			connString: "user=ivan password=secret host=localhost port=3050 dbname=mydb application_name=fbxtest search_path=myschema connect_timeout=5",
 			config: &fbconn.Config{
-				User:           "ivan",
-				Password:       "secret",
-				Host:           "localhost",
-				Port:           3050,
-				Database:       "mydb",
-				ConnectTimeout: 5 * time.Second,
-				RuntimeParams: map[string]string{
-					"application_name": "fbxtest",
-					"search_path":      "myschema",
-				},
+				User:             "ivan",
+				Password:         "secret",
+				Host:             "localhost",
+				Port:             3050,
+				Database:         "mydb",
+				ConnectTimeout:   5 * time.Second,
+				ApplicationName:  "fbxtest",
+				AdditionalParams: map[string]string{"search_path": "myschema"},
 			},
 		},
 		{
 			name:       "Key/value fetch batch size",
 			connString: "user=ivan password=secret host=localhost port=3050 dbname=mydb fetch_batch_size=77",
 			config: &fbconn.Config{
-				User:           "ivan",
-				Password:       "secret",
-				Host:           "localhost",
-				Port:           3050,
-				Database:       "mydb",
-				FetchBatchSize: 77,
-				RuntimeParams:  map[string]string{},
+				User:             "ivan",
+				Password:         "secret",
+				Host:             "localhost",
+				Port:             3050,
+				Database:         "mydb",
+				FetchBatchSize:   77,
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "Key/value create database",
 			connString: "user=ivan password=secret host=localhost port=3050 dbname=mydb create_database=true",
 			config: &fbconn.Config{
-				User:           "ivan",
-				Password:       "secret",
-				Host:           "localhost",
-				Port:           3050,
-				Database:       "mydb",
-				CreateDatabase: true,
-				RuntimeParams:  map[string]string{},
+				User:             "ivan",
+				Password:         "secret",
+				Host:             "localhost",
+				Port:             3050,
+				Database:         "mydb",
+				CreateDatabase:   true,
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "Key/value with escaped single quote",
 			connString: "user=ivan\\'s password=secret host=localhost port=3050 dbname=mydb",
 			config: &fbconn.Config{
-				User:          "ivan's",
-				Password:      "secret",
-				Host:          "localhost",
-				Port:          3050,
-				Database:      "mydb",
-				RuntimeParams: map[string]string{},
+				User:             "ivan's",
+				Password:         "secret",
+				Host:             "localhost",
+				Port:             3050,
+				Database:         "mydb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "Key/value with escaped backslash",
 			connString: "user=ivan password=sooper\\\\secret host=localhost port=3050 dbname=mydb",
 			config: &fbconn.Config{
-				User:          "ivan",
-				Password:      "sooper\\secret",
-				Host:          "localhost",
-				Port:          3050,
-				Database:      "mydb",
-				RuntimeParams: map[string]string{},
+				User:             "ivan",
+				Password:         "sooper\\secret",
+				Host:             "localhost",
+				Port:             3050,
+				Database:         "mydb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "Key/value with single quoted values",
 			connString: "user='ivan' host='localhost' dbname='mydb'",
 			config: &fbconn.Config{
-				User:          "ivan",
-				Host:          "localhost",
-				Port:          defaultPort,
-				Database:      "mydb",
-				RuntimeParams: map[string]string{},
+				User:             "ivan",
+				Host:             "localhost",
+				Port:             defaultPort,
+				Database:         "mydb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "Key/value with single quoted value with escaped single quote",
 			connString: "user='ivan\\'s' host='localhost' dbname='mydb'",
 			config: &fbconn.Config{
-				User:          "ivan's",
-				Host:          "localhost",
-				Port:          defaultPort,
-				Database:      "mydb",
-				RuntimeParams: map[string]string{},
+				User:             "ivan's",
+				Host:             "localhost",
+				Port:             defaultPort,
+				Database:         "mydb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "Key/value with empty single quoted value",
 			connString: "user='ivan' password='' host='localhost' dbname='mydb'",
 			config: &fbconn.Config{
-				User:          "ivan",
-				Host:          "localhost",
-				Port:          defaultPort,
-				Database:      "mydb",
-				RuntimeParams: map[string]string{},
+				User:             "ivan",
+				Host:             "localhost",
+				Port:             defaultPort,
+				Database:         "mydb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "Key/value with space between key and value",
 			connString: "user = 'ivan' password = '' host = 'localhost' dbname = 'mydb'",
 			config: &fbconn.Config{
-				User:          "ivan",
-				Host:          "localhost",
-				Port:          defaultPort,
-				Database:      "mydb",
-				RuntimeParams: map[string]string{},
+				User:             "ivan",
+				Host:             "localhost",
+				Port:             defaultPort,
+				Database:         "mydb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "Key/value multiple hosts one port",
 			connString: "user=sysdba password=secret host=foo,bar,baz port=3050 dbname=mydb",
 			config: &fbconn.Config{
-				User:          "sysdba",
-				Password:      "secret",
-				Host:          "foo",
-				Port:          3050,
-				Database:      "mydb",
-				RuntimeParams: map[string]string{},
+				User:             "sysdba",
+				Password:         "secret",
+				Host:             "foo",
+				Port:             3050,
+				Database:         "mydb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 				Fallbacks: []*fbconn.FallbackConfig{
 					{
 						Host: "bar",
@@ -375,12 +403,13 @@ func TestParseConfig(t *testing.T) {
 			name:       "Key/value multiple hosts multiple ports",
 			connString: "user=sysdba password=secret host=foo,bar,baz port=3050,3051,3052 dbname=mydb",
 			config: &fbconn.Config{
-				User:          "sysdba",
-				Password:      "secret",
-				Host:          "foo",
-				Port:          3050,
-				Database:      "mydb",
-				RuntimeParams: map[string]string{},
+				User:             "sysdba",
+				Password:         "secret",
+				Host:             "foo",
+				Port:             3050,
+				Database:         "mydb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 				Fallbacks: []*fbconn.FallbackConfig{
 					{
 						Host: "bar",
@@ -397,66 +426,67 @@ func TestParseConfig(t *testing.T) {
 			name:       "URL without host but with port still uses default host",
 			connString: "firebird://ivan:secret@:1/mydb",
 			config: &fbconn.Config{
-				User:          "ivan",
-				Password:      "secret",
-				Host:          defaultHost,
-				Port:          1,
-				Database:      "mydb",
-				RuntimeParams: map[string]string{},
+				User:             "ivan",
+				Password:         "secret",
+				Host:             defaultHost,
+				Port:             1,
+				Database:         "mydb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "database url with unix path to database",
 			connString: "firebird://user:secret@localhost:3050//db/mydb.fdb?connect_timeout=5&application_name=fbxtest",
 			config: &fbconn.Config{
-				User:           "user",
-				Password:       "secret",
-				Host:           "localhost",
-				Port:           3050,
-				Database:       "/db/mydb.fdb",
-				ConnectTimeout: 5 * time.Second,
-				RuntimeParams: map[string]string{
-					"application_name": "fbxtest",
-				},
+				User:             "user",
+				Password:         "secret",
+				Host:             "localhost",
+				Port:             3050,
+				Database:         "/db/mydb.fdb",
+				ConnectTimeout:   5 * time.Second,
+				ApplicationName:  "fbxtest",
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "database url with windows path to database",
 			connString: "firebird://user:secret@localhost:3050/c:\\db\\mydb.fdb?connect_timeout=5&application_name=fbxtest",
 			config: &fbconn.Config{
-				User:           "user",
-				Password:       "secret",
-				Host:           "localhost",
-				Port:           3050,
-				Database:       "c:\\db\\mydb.fdb",
-				ConnectTimeout: 5 * time.Second,
-				RuntimeParams: map[string]string{
-					"application_name": "fbxtest",
-				},
+				User:             "user",
+				Password:         "secret",
+				Host:             "localhost",
+				Port:             3050,
+				Database:         "c:\\db\\mydb.fdb",
+				ConnectTimeout:   5 * time.Second,
+				ApplicationName:  "fbxtest",
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "database url missing port",
 			connString: "firebird://user:secret@localhost/c:\\db\\mydb.fdb",
 			config: &fbconn.Config{
-				User:          "user",
-				Password:      "secret",
-				Host:          "localhost",
-				Port:          defaultPort,
-				Database:      "c:\\db\\mydb.fdb",
-				RuntimeParams: map[string]string{},
+				User:             "user",
+				Password:         "secret",
+				Host:             "localhost",
+				Port:             defaultPort,
+				Database:         "c:\\db\\mydb.fdb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
 			name:       "URL multiple hosts with some ports omitted",
 			connString: "firebird://user:secret@foo,bar:3051/c:\\db\\mydb.fdb",
 			config: &fbconn.Config{
-				User:          "user",
-				Password:      "secret",
-				Host:          "foo",
-				Port:          defaultPort,
-				Database:      "c:\\db\\mydb.fdb",
-				RuntimeParams: map[string]string{},
+				User:             "user",
+				Password:         "secret",
+				Host:             "foo",
+				Port:             defaultPort,
+				Database:         "c:\\db\\mydb.fdb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 				Fallbacks: []*fbconn.FallbackConfig{
 					{
 						Host: "bar",
@@ -469,12 +499,13 @@ func TestParseConfig(t *testing.T) {
 			name:       "URL multiple hosts with empty middle host",
 			connString: "firebird://user:secret@foo,,baz/c:\\db\\mydb.fdb",
 			config: &fbconn.Config{
-				User:          "user",
-				Password:      "secret",
-				Host:          "foo",
-				Port:          defaultPort,
-				Database:      "c:\\db\\mydb.fdb",
-				RuntimeParams: map[string]string{},
+				User:             "user",
+				Password:         "secret",
+				Host:             "foo",
+				Port:             defaultPort,
+				Database:         "c:\\db\\mydb.fdb",
+				ApplicationName:  appname,
+				AdditionalParams: map[string]string{},
 				Fallbacks: []*fbconn.FallbackConfig{
 					{
 						Host: defaultHost,
@@ -517,8 +548,8 @@ func TestParseConfigWireCompression(t *testing.T) {
 		config, err := fbconn.ParseConfig(connString)
 		require.NoError(t, err)
 		require.True(t, config.WireCompression)
-		require.NotContains(t, config.RuntimeParams, "wire_compression")
-		require.NotContains(t, config.RuntimeParams, "wire_compress")
+		require.NotContains(t, config.AdditionalParams, "wire_compression")
+		require.NotContains(t, config.AdditionalParams, "wire_compress")
 	}
 }
 
@@ -630,10 +661,10 @@ func TestConfigCopyOriginalConfigDidNotChange(t *testing.T) {
 	assertConfigsEqual(t, original, copied, "Test Config.Copy() returns equal config")
 
 	copied.Port = uint16(3051)
-	copied.RuntimeParams["foo"] = "bar"
+	copied.AdditionalParams["foo"] = "bar"
 
 	assert.Equal(t, uint16(3050), original.Port)
-	assert.Equal(t, "", original.RuntimeParams["foo"])
+	assert.Equal(t, "", original.AdditionalParams["foo"])
 }
 
 func TestConfigCopyCanBeUsedToConnect(t *testing.T) {
@@ -712,11 +743,12 @@ func assertConfigsEqual(t *testing.T, expected, actual *fbconn.Config, testName 
 	assert.Equalf(t, expected.CreateDatabase, actual.CreateDatabase, "%s - CreateDatabase", testName)
 	assert.Equalf(t, expected.Port, actual.Port, "%s - Port", testName)
 	assert.Equalf(t, expected.User, actual.User, "%s - User", testName)
+	assert.Equalf(t, expected.ApplicationName, actual.ApplicationName, "%s - ApplicationName", testName)
 	assert.Equalf(t, expected.Password, actual.Password, "%s - Password", testName)
 	assert.Equalf(t, expected.ConnectTimeout, actual.ConnectTimeout, "%s - ConnectTimeout", testName)
 	assert.Equalf(t, expected.WireCompression, actual.WireCompression, "%s - WireCompression", testName)
 	assert.Equalf(t, expected.DefaultTransactionIsolation, actual.DefaultTransactionIsolation, "%s - DefaultTransactionIsolation", testName)
-	assert.Equalf(t, expected.RuntimeParams, actual.RuntimeParams, "%s - RuntimeParams", testName)
+	assert.Equalf(t, expected.AdditionalParams, actual.AdditionalParams, "%s - AdditionalParams", testName)
 	expectedFetchBatchSize := expected.FetchBatchSize
 	if expectedFetchBatchSize == 0 {
 		expectedFetchBatchSize = fbconn.DefaultFetchBatchSize
@@ -752,6 +784,14 @@ func TestParseConfigEnv(t *testing.T) {
 			osUserName = osUser.Username
 		}
 	}
+	appname, err := os.Executable()
+	if err == nil {
+		if len(appname) > 255 {
+			appname = appname[:255]
+		}
+	} else {
+		appname = "fbx"
+	}
 
 	fbEnvvars := []string{"FBHOST", "FBPORT", "FBDATABASE", "FBUSER", "FBPASSWORD", "FBAPPNAME", "FBCONNECT_TIMEOUT", "FBTZ", "FBFETCH_BATCH_SIZE", "FBWIRECOMPRESSION", "FBSEARCHPATH"}
 
@@ -765,11 +805,12 @@ func TestParseConfigEnv(t *testing.T) {
 			name:    "FBHOST only",
 			envvars: map[string]string{"FBHOST": "123.123.123.123"},
 			config: &fbconn.Config{
-				SystemUser: osUserName,
-				Host:       "123.123.123.123",
-				Port:       3050,
+				SystemUser:      osUserName,
+				ApplicationName: appname,
+				Host:            "123.123.123.123",
+				Port:            3050,
 
-				RuntimeParams: map[string]string{},
+				AdditionalParams: map[string]string{},
 			},
 		},
 		{
@@ -788,15 +829,16 @@ func TestParseConfigEnv(t *testing.T) {
 				"FBSEARCHPATH":       "myschema",
 			},
 			config: &fbconn.Config{
-				Host:            "123.123.123.123",
-				Port:            7777,
-				Database:        "foo",
-				User:            "bar",
-				Password:        "baz",
-				ConnectTimeout:  10 * time.Second,
-				FetchBatchSize:  64,
-				WireCompression: true,
-				RuntimeParams:   map[string]string{"application_name": "fbxtest", "timezone": "America/New_York", "search_path": "myschema"},
+				Host:             "123.123.123.123",
+				Port:             7777,
+				Database:         "foo",
+				User:             "bar",
+				Password:         "baz",
+				ConnectTimeout:   10 * time.Second,
+				FetchBatchSize:   64,
+				WireCompression:  true,
+				ApplicationName:  "fbxtest",
+				AdditionalParams: map[string]string{"timezone": "America/New_York", "search_path": "myschema"},
 			},
 		},
 	}

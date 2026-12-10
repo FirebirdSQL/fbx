@@ -44,18 +44,27 @@ func TestConnectConfig(t *testing.T) {
 func TestParseConfigExtractsPoolArguments(t *testing.T) {
 	t.Parallel()
 
-	config, err := fbxpool.ParseConfig("pool_max_conns=42 pool_min_conns=1 pool_min_idle_conns=2 pool_ping_timeout=250ms")
-	assert.NoError(t, err)
+	config, err := fbxpool.ParseConfig("pool_max_conns=42 pool_min_conns=1 pool_min_idle_conns=2 pool_ping_timeout=250ms " +
+		"pool_max_conn_lifetime=2h pool_max_conn_idle_time=3m pool_health_check_period=4s pool_max_conn_lifetime_jitter=5s")
+	require.NoError(t, err)
 	assert.EqualValues(t, 42, config.MaxConns)
 	assert.EqualValues(t, 1, config.MinConns)
 	assert.EqualValues(t, 2, config.MinIdleConns)
 	assert.Equal(t, 250*time.Millisecond, config.PingTimeout)
+	assert.Equal(t, 2*time.Hour, config.MaxConnLifetime)
+	assert.Equal(t, 3*time.Minute, config.MaxConnIdleTime)
+	assert.Equal(t, 4*time.Second, config.HealthCheckPeriod)
+	assert.Equal(t, 5*time.Second, config.MaxConnLifetimeJitter)
 
-	// Pool parameters must be removed from the connection's RuntimeParams.
-	assert.NotContains(t, config.ConnConfig.RuntimeParams, "pool_max_conns")
-	assert.NotContains(t, config.ConnConfig.RuntimeParams, "pool_min_conns")
-	assert.NotContains(t, config.ConnConfig.RuntimeParams, "pool_min_idle_conns")
-	assert.NotContains(t, config.ConnConfig.RuntimeParams, "pool_ping_timeout")
+	// Pool parameters must be removed from the connection's AdditionalParams.
+	assert.NotContains(t, config.ConnConfig.AdditionalParams, "pool_max_conns")
+	assert.NotContains(t, config.ConnConfig.AdditionalParams, "pool_min_conns")
+	assert.NotContains(t, config.ConnConfig.AdditionalParams, "pool_min_idle_conns")
+	assert.NotContains(t, config.ConnConfig.AdditionalParams, "pool_ping_timeout")
+	assert.NotContains(t, config.ConnConfig.AdditionalParams, "pool_max_conn_lifetime")
+	assert.NotContains(t, config.ConnConfig.AdditionalParams, "pool_max_conn_idle_time")
+	assert.NotContains(t, config.ConnConfig.AdditionalParams, "pool_health_check_period")
+	assert.NotContains(t, config.ConnConfig.AdditionalParams, "pool_max_conn_lifetime_jitter")
 
 	config, err = fbxpool.ParseConfig("")
 	assert.NoError(t, err)
@@ -329,7 +338,7 @@ func TestPoolBeforeConnect(t *testing.T) {
 	require.NoError(t, err)
 
 	config.BeforeConnect = func(ctx context.Context, cfg *fbx.ConnConfig) error {
-		cfg.RuntimeParams["application_name"] = "app_before_connect"
+		cfg.ApplicationName = "app_before_connect"
 		return nil
 	}
 

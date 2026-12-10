@@ -64,7 +64,7 @@ func TestParseConfigDefaultTransactionIsolation(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tt.isolation, config.DefaultTransactionIsolation)
 			require.Equal(t, tt.isolation, config.Copy().DefaultTransactionIsolation)
-			require.NotContains(t, config.RuntimeParams, "default_transaction_isolation")
+			require.NotContains(t, config.AdditionalParams, "default_transaction_isolation")
 		})
 	}
 	for _, value := range []string{"read uncommitted", "read_uncommitted", "read__committed", "read  committed", "snapshot", "invalid"} {

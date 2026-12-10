@@ -25,24 +25,25 @@ type GetSSLPasswordFunc func(ctx context.Context) string
 const DefaultBlobBufferSize = 16384
 const DefaultFetchBatchSize = 400
 
-// Config contains settings used to establish a connection to a Firebird/RedDatabase server. It must be created by [ParseConfig] (or ParseConfigWithOptions). A
+// Config contains settings used to establish a connection to a Firebird/RedDatabase server. It must be created by [ParseConfig] (or [ParseConfigWithOptions]). A
 // manually initialized Config will cause ConnectConfig to panic.
 type Config struct {
-	Host           string
-	Port           uint16
-	Database       string
-	CreateDatabase bool
-	User           string
-	Role           string
-	SystemUser     string
-	SystemHost     string
-	Password       string
-	ConnectTimeout time.Duration
-	DialFunc       DialFunc   // e.g. net.Dialer.DialContext
-	LookupFunc     LookupFunc // e.g. net.Resolver.LookupHost
-	BuildFrontend  BuildFrontendFunc
-	AuthPluginList []string
-	WireCrypt      bool
+	Host            string
+	Port            uint16
+	Database        string
+	CreateDatabase  bool
+	User            string
+	Role            string
+	SystemUser      string
+	SystemHost      string
+	ApplicationName string
+	Password        string
+	ConnectTimeout  time.Duration
+	DialFunc        DialFunc   // e.g. net.Dialer.DialContext
+	LookupFunc      LookupFunc // e.g. net.Resolver.LookupHost
+	BuildFrontend   BuildFrontendFunc
+	AuthPluginList  []string
+	WireCrypt       bool
 	// WireCompression requests zlib wire compression.
 	// The connection remains uncompressed if the server declines the request.
 	WireCompression bool
@@ -79,7 +80,9 @@ type Config struct {
 	// when a context passed to a FbConn method is canceled.
 	BuildContextWatcherHandler func(*FbConn) ctxwatch.Handler
 
-	RuntimeParams map[string]string // Run-time parameters to set on connection as session default values (e.g. search_path or application_name)
+	// AdditionalParams contains parameters to set on connection as session default values (e.g. search_path or timezone)
+	// and high-level modules parameters (e.g. pool_max_conns or default_query_exec_mode)
+	AdditionalParams map[string]string
 
 	Fallbacks []*FallbackConfig
 
@@ -156,10 +159,10 @@ func (c *Config) Copy() *Config {
 	if newConf.DPB != nil {
 		newConf.DPB = append([]byte(nil), c.DPB...)
 	}
-	if newConf.RuntimeParams != nil {
-		newConf.RuntimeParams = make(map[string]string, len(c.RuntimeParams))
-		for k, v := range c.RuntimeParams {
-			newConf.RuntimeParams[k] = v
+	if newConf.AdditionalParams != nil {
+		newConf.AdditionalParams = make(map[string]string, len(c.AdditionalParams))
+		for k, v := range c.AdditionalParams {
+			newConf.AdditionalParams[k] = v
 		}
 	}
 	if newConf.ConstructorOptions != nil {
@@ -248,6 +251,54 @@ func NetworkAddress(host string, port uint16) (network, address string) {
 	return "tcp", net.JoinHostPort(host, strconv.Itoa(int(port)))
 }
 
+// availableParams is a list of available config parameters. If the value is true, the parameter is added to Config.AdditionalParams;
+// if false, it is added directly to Config.
+var availableParams = map[string]bool{
+	"host":                          false,
+	"port":                          false,
+	"database":                      false,
+	"create_database":               false,
+	"user":                          false,
+	"password":                      false,
+	"connect_timeout":               false,
+	"auth_plugin_list":              false,
+	"system_user":                   false,
+	"wire_crypt":                    false,
+	"wire_compression":              false,
+	"system_host":                   false,
+	"client_version":                false,
+	"encoding":                      false,
+	"default_transaction_read_only": false,
+	"autocommit":                    false,
+	"blob_buffer_size":              false,
+	"use_stream_blobs":              false,
+	"max_inline_blob_size":          false,
+	"max_blob_cache_size":           false,
+	"fetch_batch_size":              false,
+	"target_session_attrs":          false,
+	"role":                          false,
+	"application_name":              false,
+	"page_size":                     false,
+	"set_db_charset":                false,
+	"default_transaction_isolation": false,
+	// Parameters for which the explicitly specified empty value differs from the unspecified value
+	"search_path": true,
+	"timezone":    true,
+	// fbx.Config Parameters
+	"default_query_exec_mode":   true,
+	"statement_cache_capacity":  true,
+	"batch_insert_pending_size": true,
+	// fbxpool.Config Parameters
+	"pool_min_idle_conns":           true,
+	"pool_max_conn_lifetime":        true,
+	"pool_max_conn_idle_time":       true,
+	"pool_health_check_period":      true,
+	"pool_max_conn_lifetime_jitter": true,
+	"pool_ping_timeout":             true,
+	"pool_max_conns":                true,
+	"pool_min_conns":                true,
+}
+
 // ParseConfig builds a *Config from connString.
 //
 // connString may be:
@@ -275,9 +326,10 @@ func NetworkAddress(host string, port uint16) (network, address string) {
 //
 //	FBHOST, FBPORT, FBDATABASE, FBUSER, FBPASSWORD
 //	FBAPPNAME, FBTZ, FBCONNECT_TIMEOUT, FBFETCH_BATCH_SIZE, FBWIRECOMPRESSION
-//	FBTARGETSESSIONATTRS, FBOPTIONS
+//	FBTARGETSESSIONATTRS, FBSEARCHPATH
 //
-// Any unrecognized options are preserved in Config.RuntimeParams.
+// Recognized parameters intended for the higher-level fbx and fbxpool parsers are
+// preserved in Config.AdditionalParams for those parsers to consume. Unknown parameters return an error.
 //
 // Multiple hosts/ports may be specified using comma-separated values; they will be tried in order.
 // This is exposed via Config.Fallbacks and can be used for HA / failover.
@@ -355,7 +407,7 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 		User:                 settings["user"],
 		Password:             settings["password"],
 		Role:                 settings["role"],
-		RuntimeParams:        make(map[string]string),
+		AdditionalParams:     make(map[string]string),
 		BuildFrontend: func(r io.Reader, w io.Writer) *fbproto.Client {
 			return fbproto.NewClient(r, w, encoding)
 		},
@@ -372,6 +424,7 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 		WireCompression:            convertToBool(settings["wire_compression"], false),
 		SystemUser:                 settings["system_user"],
 		SystemHost:                 settings["system_host"],
+		ApplicationName:            settings["application_name"],
 		ClientVersion:              settings["client_version"],
 		Encoding:                   settings["encoding"],
 		SetDbCharset:               settings["set_db_charset"],
@@ -447,39 +500,15 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 
 	config.LookupFunc = makeDefaultResolver().LookupHost
 
-	notRuntimeParams := map[string]struct{}{
-		"host":                          {},
-		"port":                          {},
-		"database":                      {},
-		"create_database":               {},
-		"user":                          {},
-		"password":                      {},
-		"connect_timeout":               {},
-		"auth_plugin_list":              {},
-		"system_user":                   {},
-		"wire_crypt":                    {},
-		"wire_compression":              {},
-		"system_host":                   {},
-		"client_version":                {},
-		"encoding":                      {},
-		"set_db_charset":                {},
-		"default_transaction_read_only": {},
-		"default_transaction_isolation": {},
-		"autocommit":                    {},
-		"blob_buffer_size":              {},
-		"use_stream_blobs":              {},
-		"max_inline_blob_size":          {},
-		"max_blob_cache_size":           {},
-		"fetch_batch_size":              {},
-		"target_session_attrs":          {},
-		"page_size":                     {},
-	}
-
 	for k, v := range settings {
-		if _, present := notRuntimeParams[k]; present {
-			continue
+		isAdditional, present := availableParams[k]
+		if !present {
+			return nil, &ParseConfigError{ConnString: connString, msg: "invalid parameter", err: fmt.Errorf("%q is unknown", k)}
 		}
-		config.RuntimeParams[k] = v
+		if isAdditional {
+			config.AdditionalParams[k] = v
+		}
+
 	}
 
 	hosts := strings.Split(settings["host"], ",")
@@ -568,7 +597,6 @@ func parseEnvSettings() map[string]string {
 		"FBFETCH_BATCH_SIZE":   "fetch_batch_size",
 		"FBWIRECOMPRESSION":    "wire_compression",
 		"FBTZ":                 "timezone",
-		"FBOPTIONS":            "options",
 		"FBSEARCHPATH":         "search_path",
 	}
 
