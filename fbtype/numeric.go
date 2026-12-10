@@ -126,7 +126,7 @@ func (n Numeric) String() string {
 		return ""
 	}
 
-	buf, err := encodeNumericText(n, nil)
+	buf, err := encodeNumericText(n)
 	if err != nil {
 		return fmt.Sprintf("<invalid Numeric: %v>", err)
 	}
@@ -261,7 +261,7 @@ func (n Numeric) Value() (driver.Value, error) {
 		return nil, nil
 	}
 
-	buf, err := encodeNumericText(n, nil)
+	buf, err := encodeNumericText(n)
 	if err != nil {
 		return nil, err
 	}
@@ -274,7 +274,7 @@ func (n Numeric) MarshalJSON() ([]byte, error) {
 		return []byte("null"), nil
 	}
 
-	return encodeNumericText(n, nil)
+	return encodeNumericText(n)
 }
 
 // UnmarshalJSON decodes a JSON number, JSON string, or null into n.
@@ -485,7 +485,7 @@ func (p encodePlanNumericCodecTextString) Encode(value any, buf []byte) ([]byte,
 	return EncodeNumericBinaryFB(buf, n, p.typeMetadata.Scale, p.typeMetadata.Length)
 }
 
-func encodeNumericText(n Numeric, buf []byte) (newBuf []byte, err error) {
+func encodeNumericText(n Numeric) (newBuf []byte, err error) {
 	if !n.Valid {
 		return nil, nil
 	}
@@ -493,9 +493,7 @@ func encodeNumericText(n Numeric, buf []byte) (newBuf []byte, err error) {
 		return nil, err
 	}
 
-	buf = append(buf, n.numberTextBytes()...)
-
-	return buf, nil
+	return n.numberTextBytes(), nil
 }
 
 // PlanScan returns a scan plan for supported Firebird NUMERIC and DECIMAL target values.
@@ -706,7 +704,7 @@ func (p scanPlanBinaryNumericToTextScanner) Scan(src []byte, dst any) error {
 		return err
 	}
 
-	sbuf, err := encodeNumericText(n, nil)
+	sbuf, err := encodeNumericText(n)
 	if err != nil {
 		return err
 	}
@@ -753,7 +751,7 @@ func (c NumericCodec) DecodeDatabaseSQLValue(m *Map, typeMetadata TypeMetadata, 
 		return nil, nil
 	}
 
-	buf, err := encodeNumericText(n, nil)
+	buf, err := encodeNumericText(n)
 	if err != nil {
 		return nil, err
 	}
