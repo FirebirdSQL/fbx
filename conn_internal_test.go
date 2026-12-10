@@ -512,6 +512,41 @@ func TestExecCanceledAfterStartingPrepareTransaction(t *testing.T) {
 	}
 }
 
+func TestTxExecCanceledBeforeFirstFetch(t *testing.T) {
+	dsn := os.Getenv("FBX_TEST_DATABASE")
+	if dsn == "" {
+		t.Skip("FBX_TEST_DATABASE is not set")
+	}
+	ctx := t.Context()
+	config := mustParseConfig(t, dsn)
+	config.DefaultQueryExecMode = QueryExecModeCacheStatement
+	conn := mustConnect(t, config)
+	defer func() { require.NoError(t, conn.Close(ctx)) }()
+	tx, err := conn.Begin(ctx)
+	require.NoError(t, err)
+
+	requestCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var fetchSent bool
+	client := conn.FbConn().Client()
+	client.Trace(cleanupTraceFunc(func(p []byte) {
+		switch {
+		case strings.HasPrefix(string(p), "C\tExecute "):
+			cancel()
+		case strings.HasPrefix(string(p), "C\tFetch "):
+			fetchSent = true
+		}
+	}), fbproto.TracerOptions{SuppressTimestamps: true})
+	defer client.Untrace()
+
+	_, err = tx.Exec(requestCtx, "select cast(1 as integer) from rdb$database")
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, fbconn.SafeToRetry(err))
+	require.False(t, fetchSent)
+	require.True(t, conn.IsClosed())
+	require.ErrorIs(t, tx.Commit(ctx), fbconn.ErrConnClosed)
+}
+
 func TestExecCanceledAfterArgumentEncoding(t *testing.T) {
 	const sql = "select cast(? as integer) from rdb$database"
 	for _, tt := range []struct {

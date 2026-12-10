@@ -2598,8 +2598,7 @@ func (rr *ResultReader) NextRow() bool {
 			return false
 		}
 		if fetchCanceled {
-			// Execute may already be partially sent and Close will finish it.
-			// This cancellation is therefore not safe to retry.
+			// A large Execute may already have reached the server before Fetch.
 			rr.concludeCommand(QueryStatus{}, &errTimeout{err: rr.ctx.Err()})
 			return false
 		}
@@ -2696,16 +2695,19 @@ func (fbConn *FbConn) discardFetchAfterFailedExecute() error {
 	return fmt.Errorf("unexpected response %T to fetch after failed execute", msg)
 }
 
-func (rr *ResultReader) finishDeferredExecute() error {
-	if !rr.deferredExecute {
-		return nil
-	}
+func (rr *ResultReader) finishDeferredExecute(stopOnCancel bool) error {
 	rr.fbConn.deferredExecutePending.Store(false)
 	if rr.fbConn.IsClosed() {
 		rr.deferredExecute = false
 		return ErrConnClosed
 	}
-	if err := rr.fbConn.flushWithPotentialWriteReadDeadlock(); err != nil {
+	err := rr.fbConn.withWriteLock(func() error {
+		if stopOnCancel && rr.ctx.Err() != nil {
+			return &errTimeout{err: rr.ctx.Err()}
+		}
+		return rr.fbConn.flushWithPotentialWriteReadDeadlockLocked()
+	})
+	if err != nil {
 		rr.deferredExecute = false
 		rr.fbConn.asyncClose()
 		return normalizeTimeoutError(rr.ctx, err)
@@ -2952,17 +2954,20 @@ func (rr *ResultReader) Close() (QueryStatus, error) {
 func (rr *ResultReader) closeWithoutCommit() (QueryStatus, error) {
 	if !rr.closed {
 		if rr.deferredExecute {
-			// Stop the request watcher before flushing the buffered Execute. A
-			// canceled query must not cancel its own protocol cleanup. Internal
-			// metadata reads need the same bounded cleanup as public Close.
-			rr.fbConn.contextWatcher.Unwatch()
-			cleanupWatcher := ctxwatch.NewContextWatcher(&DeadlineContextWatcherHandler{
-				Conn:          rr.fbConn.conn,
-				DeadlineDelay: cleanupGracePeriod,
-			})
-			cleanupWatcher.Watch(rr.ctx)
-			defer cleanupWatcher.Unwatch()
-			if err := rr.finishDeferredExecute(); err != nil {
+			h, ok := rr.fbConn.contextHandler.(*DeadlineContextWatcherHandler)
+			stopOnCancel := ok && h.DeadlineDelay <= 0
+			if !stopOnCancel {
+				// Custom handlers historically allow Close to finish Execute and
+				// preserve the session even after the request was canceled.
+				rr.fbConn.contextWatcher.Unwatch()
+				cleanupWatcher := ctxwatch.NewContextWatcher(&DeadlineContextWatcherHandler{
+					Conn:          rr.fbConn.conn,
+					DeadlineDelay: cleanupGracePeriod,
+				})
+				cleanupWatcher.Watch(rr.ctx)
+				defer cleanupWatcher.Unwatch()
+			}
+			if err := rr.finishDeferredExecute(stopOnCancel); err != nil {
 				rr.concludeCommand(QueryStatus{}, err)
 			}
 		}
