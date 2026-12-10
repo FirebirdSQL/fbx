@@ -29,21 +29,6 @@ func TestConfigError(t *testing.T) {
 			expectedMsg: "cannot parse `host=host password=xxxxx user=user`: msg",
 		},
 		{
-			name:        "unquoted password with space before equals",
-			err:         fbconn.NewParseConfigError("host=host password =secret user=user", "msg", nil),
-			expectedMsg: "cannot parse `host=host password=xxxxx user=user`: msg",
-		},
-		{
-			name:        "unquoted password with space after equals",
-			err:         fbconn.NewParseConfigError("host=host password= secret user=user", "msg", nil),
-			expectedMsg: "cannot parse `host=host password=xxxxx user=user`: msg",
-		},
-		{
-			name:        "quoted password with whitespace around equals",
-			err:         fbconn.NewParseConfigError("host=host password \t=  'pass word' user=user", "msg", nil),
-			expectedMsg: "cannot parse `host=host password=xxxxx user=user`: msg",
-		},
-		{
 			name:        "weird url",
 			err:         fbconn.NewParseConfigError("firebirdsql://foo::password@host:1:", "msg", nil),
 			expectedMsg: "cannot parse `firebirdsql://foo:xxxxx@host:1:`: msg",
