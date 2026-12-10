@@ -409,6 +409,7 @@ func (fbConn *FbConn) handlePostAttachAuthChallenge(authManager *auth.AuthManage
 func (fbConn *FbConn) finishAttachAuth(config *Config, authManager *auth.AuthManager, attachAction string) error {
 	pendingCryptAck := false
 
+attachLoop:
 	for {
 		msg, err := fbConn.receiveMessage()
 		if err != nil {
@@ -452,7 +453,7 @@ func (fbConn *FbConn) finishAttachAuth(config *Config, authManager *auth.AuthMan
 			continue
 		case *fbproto.OpResponse:
 			if pendingCryptAck {
-				return nil
+				break attachLoop
 			}
 			continueLoop, err := fbConn.handleAuthResponse(m, config, authManager)
 			if err != nil {
@@ -466,13 +467,15 @@ func (fbConn *FbConn) finishAttachAuth(config *Config, authManager *auth.AuthMan
 				}
 				continue
 			}
-			return nil
+			break attachLoop
 		case *fbproto.ErrorResponse:
 			return ErrorResponseToFbError(m)
 		default:
 			return fmt.Errorf("%s failed: unexpected message type %T", attachAction, msg)
 		}
 	}
+	fbConn.client.BufferReads()
+	return nil
 }
 
 // enableWireCrypt selects a mutually supported wire-encryption plugin, sends
@@ -3152,22 +3155,26 @@ func (fbConn *FbConn) SyncConn(ctx context.Context) error {
 		return fmt.Errorf("SyncConn: %w", ErrConnClosed)
 	}
 
-	for i := 0; i < 10; i++ {
+	for pings := 0; ; pings++ {
 		if fbConn.bgReader.Status() == bgreader.StatusStopped &&
 			fbConn.bgReader.Buffered() == 0 &&
+			!fbConn.client.HasBufferedData() &&
 			fbConn.client.LazyCounter() == 0 &&
 			fbConn.peekedMsg == nil &&
 			fbConn.bufferingReceiveMsg == nil {
 			return nil
 		}
 
+		if pings == 10 {
+			return errors.New("SyncConn: conn never synchronized")
+		}
+
+		// A manually configured client can enter SyncConn before enabling read-ahead.
+		fbConn.client.BufferReads()
 		if err := fbConn.Ping(ctx); err != nil {
 			return fmt.Errorf("SyncConn: Ping failed while syncing conn: %w", err)
 		}
 	}
-
-	// Reached only if the server keeps pushing async data (e.g. events) and the read buffer never drains.
-	return errors.New("SyncConn: conn never synchronized")
 }
 
 // CustomData returns a map that can be used to associate custom data with the connection.
