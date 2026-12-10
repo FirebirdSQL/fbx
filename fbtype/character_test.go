@@ -19,10 +19,12 @@ type emptyFmtStringer struct{}
 const utf8CharsetID = 4
 
 func BenchmarkTextCodecVarcharUTF8(b *testing.B) {
+	const mixedUTF8 = "hello 漢 🙂"
+
 	for _, tc := range []struct{ name, text string }{
 		{"ASCII", "hello world"},
-		{"Cyrillic", "привет мир"},
-		{"Long", strings.Repeat("привет мир ", 256)},
+		{"Mixed", mixedUTF8},
+		{"LongMixed", strings.Repeat(mixedUTF8+" ", 256)},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			src := []byte(tc.text)
