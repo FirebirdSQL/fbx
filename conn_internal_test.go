@@ -471,6 +471,108 @@ func (v failingValuer) Value() (driver.Value, error) {
 	return nil, v.err
 }
 
+// cancelingIntParam finishes encoding successfully after canceling the request.
+type cancelingIntParam struct{ cancel context.CancelFunc }
+
+func (v cancelingIntParam) Value() (driver.Value, error) {
+	v.cancel()
+	return int64(7), nil
+}
+
+func TestExecCanceledAfterStartingPrepareTransaction(t *testing.T) {
+	for _, mode := range []QueryExecMode{QueryExecModeCacheStatement, QueryExecModeExec} {
+		t.Run(mode.String(), func(t *testing.T) {
+			ctx := t.Context()
+			config := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
+			config.Autocommit = true
+			config.DefaultQueryExecMode = mode
+			conn := mustConnect(t, config)
+			defer func() { require.NoError(t, conn.Close(ctx)) }()
+
+			requestCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			var commands []string
+			client := conn.FbConn().Client()
+			client.Trace(cleanupTraceFunc(func(p []byte) {
+				line := string(p)
+				if strings.HasPrefix(line, "C\t") {
+					commands = append(commands, line)
+				} else if len(commands) == 1 && commands[0] == "C\tBeginTx\n" && strings.HasPrefix(line, "S\tResponse failure=false") {
+					cancel()
+				}
+			}), fbproto.TracerOptions{SuppressTimestamps: true})
+			defer client.Untrace()
+
+			_, err := conn.Exec(requestCtx, "select 1 from rdb$database")
+			require.ErrorIs(t, err, context.Canceled)
+			require.True(t, fbconn.SafeToRetry(err))
+			require.Equal(t, []string{"C\tBeginTx\n"}, commands)
+			require.True(t, conn.IsClosed())
+		})
+	}
+}
+
+func TestExecCanceledAfterArgumentEncoding(t *testing.T) {
+	const sql = "select cast(? as integer) from rdb$database"
+	for _, tt := range []struct {
+		name       string
+		mode       QueryExecMode
+		warmCache  bool
+		explicitTx bool
+		wantClosed bool
+	}{
+		{name: "cold cache", mode: QueryExecModeCacheStatement, wantClosed: true},
+		{name: "warm cache", mode: QueryExecModeCacheStatement, warmCache: true},
+		{name: "explicit transaction", mode: QueryExecModeCacheStatement, explicitTx: true},
+		{name: "temporary statement", mode: QueryExecModeExec, wantClosed: true},
+		{name: "temporary statement in explicit transaction", mode: QueryExecModeExec, explicitTx: true, wantClosed: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			config := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
+			config.Autocommit = true
+			config.DefaultQueryExecMode = tt.mode
+			conn := mustConnect(t, config)
+			defer func() { require.NoError(t, conn.Close(ctx)) }()
+
+			exec := conn.Exec
+			var tx Tx
+			if tt.explicitTx {
+				var err error
+				tx, err = conn.Begin(ctx)
+				require.NoError(t, err)
+				exec = tx.Exec
+			}
+			if tt.warmCache {
+				_, err := exec(ctx, sql, 1)
+				require.NoError(t, err)
+			}
+			var trace strings.Builder
+			client := conn.FbConn().Client()
+			client.Trace(&trace, fbproto.TracerOptions{SuppressTimestamps: true})
+			requestCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			_, err := exec(requestCtx, sql, cancelingIntParam{cancel: cancel})
+			client.Untrace()
+
+			require.ErrorIs(t, err, context.Canceled)
+			require.True(t, fbconn.SafeToRetry(err))
+			require.NotContains(t, trace.String(), "C\tExecute ")
+			require.NotContains(t, trace.String(), "C\tRollback\n")
+			require.Equal(t, tt.wantClosed, conn.IsClosed())
+			if tt.wantClosed {
+				return
+			}
+			require.Equal(t, tt.explicitTx, conn.FbConn().ActiveBoundTx())
+			_, err = exec(ctx, sql, 42)
+			require.NoError(t, err)
+			if tt.explicitTx {
+				require.NoError(t, tx.Commit(ctx))
+			}
+		})
+	}
+}
+
 func TestExecEncodeErrorAutocommit(t *testing.T) {
 	const sql = "select cast(? as integer) from rdb$database"
 	encodeErr := errors.New("cannot encode argument")

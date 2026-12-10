@@ -1221,6 +1221,75 @@ func TestExecContextArgumentErrorKeepsConnectionAndTransaction(t *testing.T) {
 	})
 }
 
+type cancelingExecArgument func()
+
+func (cancel cancelingExecArgument) Value() (driver.Value, error) {
+	cancel()
+	return int64(7), nil
+}
+
+func TestExecContextCanceledBeforeExecute(t *testing.T) {
+	config, err := fbx.ParseConfig(os.Getenv("FBX_TEST_DATABASE"))
+	require.NoError(t, err)
+	config.DefaultQueryExecMode = fbx.QueryExecModeCacheStatement
+	db := stdlib.OpenDB(*config)
+	defer closeDB(t, db)
+	db.SetMaxOpenConns(1)
+
+	ctx := t.Context()
+	const query = "select current_connection from rdb$database where cast(? as integer) = 7"
+	execCanceled := func(exec func(context.Context, string, ...any) (sql.Result, error)) {
+		t.Helper()
+		requestCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		calls := 0
+		arg := cancelingExecArgument(func() {
+			calls++
+			cancel()
+		})
+		_, err := exec(requestCtx, query, arg)
+		require.ErrorIs(t, err, context.Canceled)
+		require.NotErrorIs(t, err, driver.ErrBadConn)
+		require.Equal(t, 1, calls)
+	}
+
+	// On the first use, Prepare opened a transaction that cannot be rolled
+	// back under the canceled context. The pool must replace the connection.
+	var before, after int64
+	require.NoError(t, db.QueryRowContext(ctx, "select current_connection from rdb$database").Scan(&before))
+	execCanceled(db.ExecContext)
+	require.NoError(t, db.QueryRowContext(ctx, query, 7).Scan(&after))
+	require.NotEqual(t, before, after)
+
+	// The same query is now cached. No new transaction needs cleanup.
+	before = after
+	execCanceled(db.ExecContext)
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer closeResource(t, conn)
+	require.NoError(t, conn.QueryRowContext(ctx, query, 7).Scan(&after))
+	require.Equal(t, before, after)
+	execCanceled(conn.ExecContext)
+	require.NoError(t, conn.QueryRowContext(ctx, query, 7).Scan(&after))
+	require.Equal(t, before, after)
+
+	expired, cancel := context.WithDeadline(ctx, time.Time{})
+	defer cancel()
+	_, err = conn.ExecContext(expired, query, 7)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotErrorIs(t, err, driver.ErrBadConn)
+
+	tx, err := conn.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	const transaction = "select current_transaction from rdb$database"
+	require.NoError(t, tx.QueryRowContext(ctx, transaction).Scan(&before))
+	execCanceled(tx.ExecContext)
+	require.NoError(t, tx.QueryRowContext(ctx, transaction).Scan(&after))
+	require.Equal(t, before, after)
+	require.NoError(t, tx.Commit())
+}
+
 func TestConnQueryContextSuccess(t *testing.T) {
 	testWithAllQueryExecModes(t, func(t *testing.T, db *sql.DB) {
 		rows, err := db.QueryContext(context.Background(), generateSeriesQuery("1", "10", "n"))

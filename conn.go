@@ -769,20 +769,27 @@ optionLoop:
 	// An existing transaction belongs to the caller of an earlier operation.
 	mayStartImplicitTx := tx == nil && c.config.Autocommit && !c.fbConn.ActiveBoundTx()
 	st, temporary, err := c.resolveStatement(ctx, tx, sql, mode)
-	if err != nil {
-		return fbconn.QueryStatus{}, err
+	if err == nil {
+		invalidateSQL = st.Description.SQL
+		if temporary {
+			defer func() {
+				if cleanupErr := st.Deallocate(ctx); cleanupErr != nil {
+					// Exec owns the only handle that could retry this release.
+					c.die()
+					err = operationerror.Join(err, cleanupErr)
+				}
+			}()
+		}
+		commandTag, err = c.execPrepared(ctx, tx, st, arguments)
 	}
-	invalidateSQL = st.Description.SQL
-	if temporary {
-		defer func() {
-			if cleanupErr := st.Deallocate(ctx); cleanupErr != nil {
-				// Exec owns the only handle that could retry this release.
-				c.die()
-				err = operationerror.Join(err, cleanupErr)
-			}
-		}()
+	if mayStartImplicitTx && err != nil {
+		// Canceling before Prepare or Execute can leave the transaction open
+		// even when the SQL is safe to retry.
+		if rbErr := c.fbConn.RollbackAutocommitTx(ctx); rbErr != nil && !errors.Is(err, rbErr) {
+			err = operationerror.Join(err, rbErr)
+		}
 	}
-	return c.execPrepared(ctx, tx, st, arguments, mayStartImplicitTx)
+	return commandTag, err
 }
 
 // resolveStatement gives registered names precedence over the execution mode.
@@ -836,12 +843,9 @@ func (c *Conn) getCachedStatement(ctx context.Context, tx *dbTx, sql string) (*f
 	return st, nil
 }
 
-func (c *Conn) execPrepared(ctx context.Context, tx *dbTx, st *fbconn.Statement, arguments []any, mayStartImplicitTx bool) (fbconn.QueryStatus, error) {
+func (c *Conn) execPrepared(ctx context.Context, tx *dbTx, st *fbconn.Statement, arguments []any) (fbconn.QueryStatus, error) {
 	err := c.eqb.Build(ctx, c, tx, c.typeMap, st.Description, arguments)
 	if err != nil {
-		if mayStartImplicitTx {
-			err = operationerror.Join(err, c.fbConn.RollbackAutocommitTx(ctx))
-		}
 		return fbconn.QueryStatus{}, err
 	}
 
