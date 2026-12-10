@@ -505,7 +505,7 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 	for k, v := range settings {
 		isAdditional, present := availableParams[k]
 		if !present {
-			return nil, &ParseConfigError{ConnString: connString, msg: "invalid parameter", err: fmt.Errorf("%s is unknown", k)}
+			return nil, &ParseConfigError{ConnString: connString, msg: "invalid parameter", err: fmt.Errorf("%q is unknown", k)}
 		}
 		if isAdditional {
 			config.AdditionalParams[k] = v

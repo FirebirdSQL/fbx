@@ -849,7 +849,7 @@ func FuzzParseConfigURIQueryRoundTrip(f *testing.F) {
 
 func TestParseConfigUnknownParameterReturnError(t *testing.T) {
 	_, err := ParseConfig("firebird://user:secret@localhost/path?x=123")
-	require.ErrorContains(t, err, "invalid parameter (x is unknown)")
+	require.ErrorContains(t, err, `invalid parameter ("x" is unknown)`)
 }
 
 func TestParseConfigURICharacterCompatibility(t *testing.T) {
