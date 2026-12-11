@@ -2,9 +2,11 @@ package fbproto
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/charmap"
 )
@@ -47,6 +49,38 @@ func TestEncodeString(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEncodeStringWithFailingCustomEncoder(t *testing.T) {
+	enc, err := NewEncoding("NONE")
+	require.NoError(t, err)
+
+	wantErr := errors.New("custom encoder failed")
+	transformer := &failingEncoderTransformer{err: wantErr}
+	enc.Encoder = &encoding.Encoder{Transformer: transformer}
+
+	got, err := enc.EncodeString("input")
+	require.ErrorIs(t, err, wantErr)
+	require.Empty(t, got)
+	require.Equal(t, 1, transformer.resetCalls, "EncodeString must reset the transformer")
+
+	gotBytes, err := enc.EncodeStringBytes("input")
+	require.ErrorIs(t, err, wantErr)
+	require.Empty(t, gotBytes)
+	require.Equal(t, 2, transformer.resetCalls, "EncodeStringBytes must reset the transformer")
+}
+
+type failingEncoderTransformer struct {
+	err        error
+	resetCalls int
+}
+
+func (t *failingEncoderTransformer) Reset() {
+	t.resetCalls++
+}
+
+func (t *failingEncoderTransformer) Transform(_, _ []byte, _ bool) (int, int, error) {
+	return 0, 0, t.err
 }
 
 func BenchmarkXDRWriteStringNone(b *testing.B) {
