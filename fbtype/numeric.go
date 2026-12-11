@@ -314,40 +314,55 @@ func (n Numeric) numberTextBytes() []byte {
 	if n.Int == nil {
 		return []byte("0")
 	}
-	if n.Int.Sign() == 0 && n.Exp >= 0 {
-		return []byte("0")
-	}
-	exp := int64(n.Exp)
 
-	buf := n.Int.Append(nil, 10)
-	if exp >= 0 {
-		if exp == 0 {
-			return buf
+	exponent := int64(n.Exp)
+	sign := n.Int.Sign()
+
+	if sign == 0 {
+		if exponent >= 0 {
+			return []byte("0")
 		}
-		buf = slices.Grow(buf, int(exp))
-		for range exp {
+
+		buf := bytes.Repeat([]byte{'0'}, int(-exponent+2))
+		buf[1] = '.'
+		return buf
+	}
+	if exponent == 0 {
+		return n.Int.Append(nil, 10)
+	}
+
+	maxDigitCount := (n.Int.BitLen() + 2) / 3
+	if exponent > 0 {
+		buf := make([]byte, 0, maxDigitCount+int(exponent))
+		buf = n.Int.Append(buf, 10)
+		for range exponent {
 			buf = append(buf, '0')
 		}
-	} else {
-		isNegative := n.Int.Sign() < 0
-		signLen := 0
-		if isNegative {
-			signLen = 1
-		}
-		digitCount := int64(len(buf) - signLen)
-		if digitCount >= -exp {
-			if digitCount == -exp {
-				return slices.Insert(buf, signLen, '0', '.')
-			} else {
-				index := len(buf) + int(exp)
-				return slices.Insert(buf, int(index), '.')
-			}
-		} else {
-			for range -exp - digitCount {
-				buf = slices.Insert(buf, signLen, '0')
-			}
-			return slices.Insert(buf, signLen, '0', '.')
-		}
+		return buf
+	}
+
+	signLen := max(-sign, 0)
+	scale := -exponent
+	capacity := signLen + max(maxDigitCount+1, int(scale+2))
+	buf := n.Int.Append(make([]byte, 0, capacity), 10)
+
+	digitCount := int64(len(buf) - signLen)
+	if digitCount > scale {
+		pointIndex := len(buf) - int(scale)
+		return slices.Insert(buf, pointIndex, '.')
+	}
+	if digitCount == scale {
+		return slices.Insert(buf, signLen, '0', '.')
+	}
+
+	digitsWithoutSign := buf[signLen:]
+	buf = buf[:capacity]
+	digitsStartIndex := signLen + 2 + int(scale-digitCount)
+	copy(buf[digitsStartIndex:], digitsWithoutSign)
+	buf[signLen] = '0'
+	buf[signLen+1] = '.'
+	for i := signLen + 2; i < digitsStartIndex; i++ {
+		buf[i] = '0'
 	}
 	return buf
 }
