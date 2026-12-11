@@ -263,10 +263,12 @@ func TestExecCanceledWhileFreeingTemporaryStatement(t *testing.T) {
 		id         byte
 		explicit   bool
 		execParams bool
+		batch      bool
 	}{
 		{name: "Conn.Exec", id: 1},
 		{name: "Tx.Exec", id: 3, explicit: true},
 		{name: "FbConn.ExecParams", id: 4, execParams: true},
+		{name: "Conn.Exec_BatchRows", id: 5, batch: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.Copy()
@@ -286,6 +288,9 @@ func TestExecCanceledWhileFreeingTemporaryStatement(t *testing.T) {
 			}
 			conn := mustConnect(t, cfg)
 			defer func() { _ = conn.Close(ctx) }()
+			if tc.batch {
+				skipIfBatchUnsupported(ctx, t, conn)
+			}
 			exec := conn.Exec
 			if tc.explicit {
 				tx, err := conn.Begin(ctx)
@@ -325,10 +330,13 @@ func TestExecCanceledWhileFreeingTemporaryStatement(t *testing.T) {
 				release = time.AfterFunc(4*time.Second, func() { _ = peer.Close() })
 			}
 			var err error
-			if tc.execParams {
+			switch {
+			case tc.execParams:
 				// INTEGER parameters are already encoded at the FbConn API.
 				_, err = conn.FbConn().ExecParams(reqCtx, insert, [][]byte{{0, 0, 0, tc.id}}).Close()
-			} else {
+			case tc.batch:
+				_, err = exec(reqCtx, insert, BatchRows{{int(tc.id)}})
+			default:
 				_, err = exec(reqCtx, insert, int(tc.id))
 			}
 			require.NotNil(t, release, "FreeStatement must reach the socket")
@@ -348,7 +356,7 @@ func TestExecCanceledWhileFreeingTemporaryStatement(t *testing.T) {
 			} else {
 				require.Equal(t, 1, commits)
 				var count int
-				require.NoError(t, observer.QueryRow(ctx, "select cast(count(*) as int) from "+table+" where id=1").Scan(&count))
+				require.NoError(t, observer.QueryRow(ctx, "select cast(count(*) as int) from "+table+" where id=?", int(tc.id)).Scan(&count))
 				require.Equal(t, 1, count)
 			}
 		})

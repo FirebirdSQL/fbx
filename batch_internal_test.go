@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"math"
 	"os"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/firebirdsql/fbx/fbconn"
+	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/firebirdsql/fbx/internal/operationerror"
 )
 
@@ -134,6 +138,72 @@ func TestExecBatchRowsCanceledAfterPrepare(t *testing.T) {
 			require.True(t, conn.IsClosed(), "the implicit transaction opened by Prepare cannot be reused")
 		})
 	}
+}
+
+type batchReleaseReader struct {
+	io.Reader
+	cancelOnReply context.CancelFunc
+}
+
+func (r *batchReleaseReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n == 0 || r.cancelOnReply == nil {
+		return n, err
+	}
+	r.cancelOnReply()
+	for err == nil {
+		_, err = r.Reader.Read(p)
+	}
+	return 0, err
+}
+
+func TestExecBatchRowsCanceledWhileReleasingCommittedBatch(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 30*time.Second)
+	defer stop()
+	cfg := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
+	cfg.DefaultQueryExecMode = QueryExecModeExec
+	observer := mustConnect(t, cfg)
+	defer func() { _ = observer.Close(ctx) }()
+	skipIfBatchUnsupported(ctx, t, observer)
+	table := fmt.Sprintf("fbx_batch_rls_%x", time.Now().UnixNano())
+	_, err := observer.Exec(ctx, "create table "+table+" (id integer primary key, v integer)")
+	require.NoError(t, err)
+	defer func() {
+		_, err := observer.Exec(ctx, "drop table "+table)
+		require.NoError(t, err)
+	}()
+	_, err = observer.Exec(ctx, "insert into "+table+" select 1, 0 from rdb$database union all select 2, 0 from rdb$database")
+	require.NoError(t, err)
+
+	request, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var reply batchReleaseReader
+	buildClient := cfg.BuildFrontend
+	cfg.BuildFrontend = func(r io.Reader, w io.Writer) *fbproto.Client {
+		reply.Reader = r
+		return buildClient(&reply, w)
+	}
+	conn := mustConnect(t, cfg)
+	defer func() { _ = conn.Close(ctx) }()
+	var guard *time.Timer
+	conn.FbConn().Client().Trace(cleanupTraceFunc(func(p []byte) {
+		if bytes.HasPrefix(p, []byte("C\t")) && bytes.Contains(p, []byte("BatchRelease")) {
+			reply.cancelOnReply = cancel
+			guard = time.AfterFunc(3*time.Second, func() { _ = conn.FbConn().Conn().Close() })
+		}
+	}), fbproto.TracerOptions{SuppressTimestamps: true})
+	defer conn.FbConn().Client().Untrace()
+
+	status, err := conn.Exec(request, "update "+table+" set v=v+1 where id=?", BatchRows{{1}, {2}})
+	require.NotNil(t, guard, "Exec must reach batch release")
+	require.True(t, guard.Stop(), "Exec kept waiting for the release reply after cancellation")
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, fbconn.SafeToRetry(err))
+	require.True(t, conn.IsClosed())
+	require.EqualValues(t, 2, status.RowsAffected())
+	var changed int
+	require.NoError(t, observer.QueryRow(ctx, "select count(*) from "+table+" where v=1").Scan(&changed))
+	require.Equal(t, 2, changed)
 }
 
 func TestBatchInsertRejectsBeforePrepare(t *testing.T) {

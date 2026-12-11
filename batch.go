@@ -29,11 +29,9 @@ func (c *Conn) execBatchRows(ctx context.Context, tx *dbTx, sql string, mode Que
 	// transaction, or an implicit transaction managed with Autocommit disabled.
 	releaseInternalTx := tx == nil && c.config.Autocommit && !c.fbConn.ActiveExplicitTx()
 	defer func() {
-		cleanupCtx, cancel := cleanupContext(ctx)
-		defer cancel()
-		cleanupErr := b.releaseWireResources(cleanupCtx)
+		cleanupErr := b.releaseWireResources(ctx)
 		if cleanupErr == nil && temporary {
-			cleanupErr = b.releaseStoredStatement(cleanupCtx)
+			cleanupErr = b.releaseStoredStatement(ctx)
 		}
 		// Prepare may have started a transaction even if encoding failed or
 		// the batch was empty. Execute already finishes it on its normal path.
