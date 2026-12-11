@@ -1,6 +1,7 @@
 package fbconn
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -121,6 +122,71 @@ func TestInterruptedSQLRequestWrite(t *testing.T) {
 						t.Fatal("still waiting for the peer after the interrupted write")
 					}
 				})
+			})
+		}
+	}
+}
+
+func TestExecCanceledAfterTransactionStart(t *testing.T) {
+	var begin bytes.Buffer
+	require.NoError(t, (&fbproto.OpTransaction{}).Write(fbproto.NewXDRWriter(&begin)))
+	for _, mode := range []string{"new_autocommit", "previous_tx_closed", "existing_implicit", "explicit", "autocommit_off"} {
+		for _, method := range []string{"ExecImmediate", "ExecParams", "Prepare", "Statement.Exec"} {
+			t.Run(mode+"/"+method, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var replies bytes.Buffer
+				w := fbproto.NewXDRWriter(&replies)
+				require.NoError(t, writeProbeResponse(w, 42)) // BeginTx succeeds.
+				require.NoError(t, writeProbeResponse(w, 0))  // Later rollback by the caller.
+				transport := &prepareCleanupTestConn{}
+				conn := newDetachTestConn(transport)
+				conn.config.Autocommit = mode != "autocommit_off"
+				conn.activeTransactions = make(map[*FBTransaction]struct{})
+				// Deliver the complete BeginTx reply even as the request is canceled.
+				conn.client = fbproto.NewClient(&batchCancelReader{Reader: &replies, cancel: cancel}, conn.writer, nil)
+
+				switch mode {
+				case "previous_tx_closed":
+					conn.internalTransaction = &FBTransaction{Connection: conn, Handle: 41, Closed: true}
+				case "existing_implicit":
+					_, _, err := conn.ensureInternalTransaction(t.Context(), nil, false)
+					require.NoError(t, err)
+				case "explicit":
+					_, err := conn.StartTransaction(t.Context())
+					require.NoError(t, err)
+				}
+				const sql = "update t set v = v + 1"
+				var err error
+				switch method {
+				case "ExecImmediate":
+					err = conn.ExecImmediate(ctx, sql)
+				case "ExecParams":
+					_, err = conn.ExecParams(ctx, sql, nil).Close()
+				case "Prepare":
+					var st *Statement
+					st, err = conn.Prepare(ctx, sql)
+					require.Nil(t, st)
+				case "Statement.Exec":
+					st := &Statement{
+						conn:        conn,
+						Description: &StatementDescription{StatementInfo: &StatementInfo{}},
+					}
+					_, err = st.Exec(ctx, nil).Close()
+				}
+				require.ErrorIs(t, err, context.Canceled)
+				require.True(t, SafeToRetry(err))
+				require.Equal(t, begin.Bytes(), transport.written.Bytes(), "only BeginTx may be sent")
+
+				if mode == "new_autocommit" || mode == "previous_tx_closed" {
+					require.True(t, conn.IsClosed())
+					waitCleanupDone(t, conn)
+				} else {
+					require.False(t, conn.IsClosed())
+					require.True(t, conn.ActiveBoundTx())
+					require.Equal(t, 42, conn.internalTransaction.Handle)
+					require.NoError(t, conn.internalTransaction.Rollback(t.Context()))
+				}
 			})
 		}
 	}

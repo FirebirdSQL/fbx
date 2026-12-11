@@ -1666,16 +1666,13 @@ func (fbConn *FbConn) convertRowDescription(src []fbproto.FieldDescriptor) []Fie
 // internal transaction to resolve its metadata. Statement.Exec uses the
 // connection's current internal transaction on each execution.
 func (fbConn *FbConn) Prepare(ctx context.Context, sql string) (*Statement, error) {
-	tx, err := fbConn.ensureInternalTransaction(ctx, nil, false)
+	tx, startedTx, err := fbConn.ensureInternalTransaction(ctx, nil, false)
 	if err != nil {
 		return nil, err
 	}
 	st, err := fbConn.prepareTx(ctx, tx, sql, statementScopeConnection)
 	if err != nil {
-		if rbErr := fbConn.rollbackInternalTxIfAutocommitOnError(ctx, tx, err); rbErr != nil {
-			err = operationerror.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
-		}
-		return nil, err
+		return nil, fbConn.rollbackAfterStatementError(ctx, tx, startedTx, err)
 	}
 	return st, nil
 }
@@ -1899,15 +1896,12 @@ func (fbConn *FbConn) sendCancelOperation(ctx context.Context, kind int) (err er
 
 // ExecImmediate executes statement immediate inside internal transaction
 func (fbConn *FbConn) ExecImmediate(ctx context.Context, sql string) error {
-	tx, err := fbConn.ensureInternalTransaction(ctx, nil, false)
+	tx, startedTx, err := fbConn.ensureInternalTransaction(ctx, nil, false)
 	if err != nil {
 		return err
 	}
 	if err := fbConn.ExecImmediateTx(ctx, tx, sql); err != nil {
-		if rbErr := fbConn.rollbackInternalTxIfAutocommitOnError(ctx, tx, err); rbErr != nil {
-			err = operationerror.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
-		}
-		return err
+		return fbConn.rollbackAfterStatementError(ctx, tx, startedTx, err)
 	}
 	return nil
 }
@@ -2024,7 +2018,7 @@ func (fbConn *FbConn) ExecTx(ctx context.Context, tx *FBTransaction, sql string)
 //
 // ResultReader must be closed before FbConn can be used again.
 func (fbConn *FbConn) ExecParams(ctx context.Context, sql string, paramValues [][]byte) *ResultReader {
-	tx, err := fbConn.ensureInternalTransaction(ctx, nil, false)
+	tx, startedTx, err := fbConn.ensureInternalTransaction(ctx, nil, false)
 	if err != nil {
 		res := ResultReader{
 			fbConn: fbConn,
@@ -2034,21 +2028,22 @@ func (fbConn *FbConn) ExecParams(ctx context.Context, sql string, paramValues []
 		res.concludeCommand(QueryStatus{}, err)
 		return &res
 	}
-	return fbConn.ExecParamsTx(ctx, tx, sql, paramValues)
+	return fbConn.execParamsTx(ctx, tx, sql, paramValues, startedTx)
 }
 
 func (fbConn *FbConn) ExecParamsTx(ctx context.Context, tx *FBTransaction, sql string, paramValues [][]byte) *ResultReader {
+	return fbConn.execParamsTx(ctx, tx, sql, paramValues, false)
+}
+
+func (fbConn *FbConn) execParamsTx(ctx context.Context, tx *FBTransaction, sql string, paramValues [][]byte, startedTx bool) *ResultReader {
 	st, err := fbConn.PrepareTx(ctx, tx, sql)
 	if err != nil {
-		if rbErr := fbConn.rollbackInternalTxIfAutocommitOnError(ctx, tx, err); rbErr != nil {
-			err = operationerror.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
-		}
 		res := ResultReader{
 			fbConn: fbConn,
 			ctx:    ctx,
 			closed: true,
 		}
-		res.concludeCommand(QueryStatus{}, err)
+		res.concludeCommand(QueryStatus{}, fbConn.rollbackAfterStatementError(ctx, tx, startedTx, err))
 		return &res
 	}
 
@@ -2056,11 +2051,19 @@ func (fbConn *FbConn) ExecParamsTx(ctx context.Context, tx *FBTransaction, sql s
 	rr.ownsStatement = st
 	if rr.err != nil {
 		rr.releaseOwnedStatement()
-		if rbErr := fbConn.rollbackInternalTxIfAutocommitOnError(ctx, tx, rr.err); rbErr != nil {
-			rr.err = operationerror.Join(rr.err, fmt.Errorf("rollback internal tx: %w", rbErr))
-		}
+		rr.err = fbConn.rollbackAfterStatementError(ctx, tx, startedTx, rr.err)
 	}
 	return rr
+}
+
+func (fbConn *FbConn) rollbackAfterStatementError(ctx context.Context, tx *FBTransaction, startedTx bool, err error) error {
+	if !startedTx && SafeToRetry(err) {
+		return err
+	}
+	if rbErr := fbConn.rollbackOwnedInternalTx(ctx, tx); rbErr != nil && !errors.Is(err, rbErr) {
+		return operationerror.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
+	}
+	return err
 }
 
 // Commit commits internal implicit transaction
@@ -2886,9 +2889,8 @@ func (fbConn *FbConn) commitInternalTx(ctx context.Context, tx *FBTransaction) e
 }
 
 // rollbackInternalTxIfAutocommitOnError rolls back the connection's implicit internal
-// transaction on an error path. No-op when tx is user-supplied, already closed,
-// Autocommit is disabled, or opErr is SafeToRetry (the operation failed before
-// reaching the server, so server-side tx state cannot have changed).
+// transaction on an error path. It skips errors that are safe to retry.
+// Callers that started tx must account for its lifetime separately.
 func (fbConn *FbConn) rollbackInternalTxIfAutocommitOnError(ctx context.Context, tx *FBTransaction, opErr error) error {
 	if SafeToRetry(opErr) {
 		return nil
@@ -3310,26 +3312,26 @@ func Construct(hc *HijackedConn) (*FbConn, error) {
 	return fbConn, nil
 }
 
-// ensureInternalTransaction starts internal transaction if not started yet and bind it to connection.
+// ensureInternalTransaction returns the bound transaction and reports whether this call started it.
 // If locked is true, the caller must already hold the connection lock.
-func (fbConn *FbConn) ensureInternalTransaction(ctx context.Context, tpb []byte, locked bool) (*FBTransaction, error) {
-	if fbConn.internalTransaction == nil || fbConn.internalTransaction.Closed {
-
-		if tpb == nil {
-			var err error
-			tpb, err = defaultTransactionTPB(fbConn.config.DefaultTransactionIsolation, fbConn.config.DefaultTransactionReadOnly)
-			if err != nil {
-				return nil, err
-			}
-		}
-		tx, err := fbConn.startTransactionTPB(ctx, tpb, locked)
-		if err != nil {
-			return nil, err
-		}
-		fbConn.internalTransaction = tx
-		fbConn.explicitTransaction = false
+func (fbConn *FbConn) ensureInternalTransaction(ctx context.Context, tpb []byte, locked bool) (*FBTransaction, bool, error) {
+	if fbConn.ActiveBoundTx() {
+		return fbConn.internalTransaction, false, nil
 	}
-	return fbConn.internalTransaction, nil
+	if tpb == nil {
+		var err error
+		tpb, err = defaultTransactionTPB(fbConn.config.DefaultTransactionIsolation, fbConn.config.DefaultTransactionReadOnly)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	tx, err := fbConn.startTransactionTPB(ctx, tpb, locked)
+	if err != nil {
+		return nil, false, err
+	}
+	fbConn.internalTransaction = tx
+	fbConn.explicitTransaction = false
+	return tx, true, nil
 }
 
 // StartTransaction starts a transaction not bound to the connection, using

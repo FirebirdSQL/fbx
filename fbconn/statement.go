@@ -6,7 +6,6 @@ import (
 	"fmt"
 
 	"github.com/firebirdsql/fbx/fbproto"
-	"github.com/firebirdsql/fbx/internal/operationerror"
 )
 
 const (
@@ -173,23 +172,18 @@ func (st *Statement) Exec(ctx context.Context, paramValues [][]byte) *ResultRead
 	}
 
 	tx := st.transaction
+	startedTx := false
 	if tx == nil {
-		if _, err := st.conn.ensureInternalTransaction(ctx, nil, false); err != nil {
-			rr := &ResultReader{
-				fbConn: st.conn,
-				ctx:    ctx,
-			}
+		tx, startedTx, err = st.conn.ensureInternalTransaction(ctx, nil, false)
+		if err != nil {
 			rr.concludeCommand(QueryStatus{}, err)
 			rr.closed = true
 			return rr
 		}
-		tx = st.conn.internalTransaction
 	}
 	rr = st.ExecTx(ctx, tx, paramValues)
 	if rr.err != nil {
-		if rbErr := st.conn.rollbackInternalTxIfAutocommitOnError(ctx, tx, rr.err); rbErr != nil {
-			rr.err = operationerror.Join(rr.err, fmt.Errorf("rollback internal tx: %w", rbErr))
-		}
+		rr.err = st.conn.rollbackAfterStatementError(ctx, tx, startedTx, rr.err)
 	}
 	return rr
 }

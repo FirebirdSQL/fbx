@@ -151,8 +151,7 @@ func (b *Batch) NeedsReset() bool {
 // In autocommit mode, a transaction started only for this preparation is rolled
 // back before returning. An existing transaction is left to its owner.
 func (fbConn *FbConn) PrepareBatchStatement(ctx context.Context, sql string) (*Statement, error) {
-	startedTx := fbConn.internalTransaction == nil || fbConn.internalTransaction.Closed
-	tx, err := fbConn.ensureInternalTransaction(ctx, nil, false)
+	tx, startedTx, err := fbConn.ensureInternalTransaction(ctx, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -565,7 +564,8 @@ func (b *Batch) resolveTx(ctx context.Context, tx *FBTransaction) (*FBTransactio
 		}
 		return b.st.transaction, nil
 	}
-	return b.st.conn.ensureInternalTransaction(ctx, nil, false)
+	tx, _, err := b.st.conn.ensureInternalTransaction(ctx, nil, false)
+	return tx, err
 }
 
 func (b *Batch) convertCompletion(c *fbproto.OpBatchCompletion) *BatchCompletion {

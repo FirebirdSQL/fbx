@@ -47,7 +47,7 @@ func (fbConn *FbConn) OpenBlob(ctx context.Context, tx *FBTransaction, blobId in
 	}
 	if tx == nil {
 		var err error
-		tx, err = fbConn.ensureInternalTransaction(ctx, nil, locked)
+		tx, _, err = fbConn.ensureInternalTransaction(ctx, nil, locked)
 		if err != nil {
 			return nil, err
 		}
@@ -78,7 +78,7 @@ func (fbConn *FbConn) CreateBlob(ctx context.Context, tx *FBTransaction, bpb []b
 	}
 	if tx == nil {
 		var err error
-		tx, err = fbConn.ensureInternalTransaction(ctx, nil, false)
+		tx, _, err = fbConn.ensureInternalTransaction(ctx, nil, false)
 		if err != nil {
 			return nil, 0, err
 		}
