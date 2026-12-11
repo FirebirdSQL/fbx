@@ -303,25 +303,29 @@ var availableParams = map[string]bool{
 //
 // connString may be:
 //
-//  - URL format (firebird:// or firebirdsql://)
-//  - keyword/value format (key=value pairs separated by spaces)
+//   - URL format (firebird:// or firebirdsql://)
+//   - keyword/value format (key=value pairs separated by spaces)
 //
 // connString may also be empty to only read from the environment and defaults.
 // Connection string values override environment variables, which override built-in defaults.
-// Defaults come from defaultSettings (e.g. host=localhost, port=3050).
+//
+// # Connection Settings
 //
 // ParseConfig recognizes the following connection parameters:
 //
 //   - host: database server IPv4 or IPv6 address or hostname (default localhost).
-//     Multiple hosts may be separated by commas. IPv6 addresses in URLs must be enclosed in square brackets.
+//     Multiple hosts may be separated by commas. Enclose IPv6 addresses in square
+//     brackets in the URL authority. Use an unbracketed IPv6 address in the host
+//     query parameter.
 //     An absolute path selects a Unix domain socket. The driver ignores port
 //     for socket connections.
 //
 //   - port: integer from 1 to 65535 (default 3050). A single port value in keyword/value
 //     format or in the URL query applies to all hosts. A comma-separated port list must
 //     have one entry per host. In a multi-host URL, a port written next to a host applies
-//     only to that host. Omitted ports use 3050 even when FBPORT is set. A port query
-//     parameter overrides the ports specified next to the hosts.
+//     only to that host. When the URL authority lists multiple hosts, omitted ports
+//     use 3050 even when FBPORT is set. A single-host URL with no port uses FBPORT
+//     when set. A port query parameter overrides the ports specified next to the hosts.
 //
 //   - database (alias dbname): database file path on the server or database alias.
 //
@@ -357,13 +361,13 @@ var availableParams = map[string]bool{
 //   - client_version: client version reported to the server (default the build version
 //     of the application's main Go module).
 //
-//   - encoding: case-sensitive connection character set: NONE, OCTETS, ASCII,
-//     UNICODE_FSS, UTF8, or CS_dynamic (default UTF8).
+//   - encoding: case-sensitive connection character set: NONE, ASCII, UNICODE_FSS, UTF8 (default UTF8).
+//     The parser also accepts OCTETS and CS_dynamic. Firebird rejects these values
+//     as connection character sets.
 //
 //   - set_db_charset: case-sensitive default character set for a database being
-//     created (default UTF8). Accepts the same character set names as encoding
-//     and is configured independently of the connection character set.
-//     Only used when creating a database.
+//     created (default UTF8). Supported values are NONE, OCTETS, ASCII, UNICODE_FSS,
+//     and UTF8. This setting is independent of the connection character set.
 //
 //   - default_transaction_read_only: boolean (default false). If true, automatically
 //     created internal transactions use READ ONLY mode. Explicit Begin/BeginTx transactions are unaffected.
@@ -378,7 +382,8 @@ var availableParams = map[string]bool{
 //     unchanged.
 //
 //   - autocommit: boolean (default true). Automatically commit successful internal
-//     transactions; query transactions are committed when their results are closed or fully read.
+//     transactions. For queries that return a [ResultReader], the transaction is
+//     committed when [ResultReader.Close] succeeds. Call it even after [ResultReader.NextRow] returns false.
 //     If false, use [FbConn.Commit] or [FbConn.Rollback]. Explicit transactions are unaffected.
 //     The database/sql adapter requires autocommit=true; use [database/sql.Tx] for explicit transactions there.
 //
@@ -424,7 +429,23 @@ var availableParams = map[string]bool{
 // Boolean parameters accept the forms supported by [strconv.ParseBool]. Invalid boolean
 // values fall back to the corresponding parameter's default.
 //
-// Examples:
+// In keyword/value connection strings, enclose values containing spaces in
+// single quotes.
+//
+//	default_transaction_isolation='read committed'
+//
+// In URL connection strings, encode spaces as %20.
+//
+//	firebird://sysdba:masterkey@localhost:3050/employee.fdb?default_transaction_isolation=read%20committed
+//
+// Recognized parameters intended for the higher-level [github.com/firebirdsql/fbx.ParseConfig]
+// and [github.com/firebirdsql/fbx/fbxpool.ParseConfig] are preserved in [Config.AdditionalParams]
+// for those parsers to consume. Unknown parameters return an error.
+//
+// Multiple hosts/ports may be specified using comma-separated values; they will be tried in order.
+// This is exposed via [Config.Fallbacks] and can be used for HA / failover.
+//
+// # Examples
 //
 //	# Keyword/Value
 //	user=sysdba password=masterkey host=localhost port=3050 database=employee.fdb
@@ -436,17 +457,13 @@ var availableParams = map[string]bool{
 //	firebird://sysdba:masterkey@/employee?host=/run/firebird/firebird.sock
 //	firebird://sysdba:masterkey@localhost:3050/new.fdb?create_database=true&set_db_charset=UTF8&page_size=8192
 //
+// # Environment Variables
+//
 // ParseConfig recognizes the following environment variables (and their equivalents in the connection string):
 //
 //	FBHOST, FBPORT, FBDATABASE, FBUSER, FBPASSWORD
 //	FBAPPNAME, FBTZ, FBCONNECT_TIMEOUT, FBFETCH_BATCH_SIZE, FBWIRECOMPRESSION
 //	FBTARGETSESSIONATTRS, FBSEARCHPATH
-//
-// Recognized parameters intended for the higher-level fbx and fbxpool parsers are
-// preserved in [Config.AdditionalParams] for those parsers to consume. Unknown parameters return an error.
-//
-// Multiple hosts/ports may be specified using comma-separated values; they will be tried in order.
-// This is exposed via [Config.Fallbacks] and can be used for HA / failover.
 func ParseConfig(connString string) (*Config, error) {
 	var parseConfigOptions ParseConfigOptions
 	return ParseConfigWithOptions(connString, parseConfigOptions)
