@@ -221,18 +221,34 @@ func TestBatchInsertRejectsBeforePrepare(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+func createBatchInsertTestTable(t *testing.T, observer *Conn) string {
+	t.Helper()
+	table := fmt.Sprintf("FBX_BI_%X", time.Now().UnixNano())
+	_, err := observer.Exec(t.Context(), "create table "+table+" (id integer)")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := observer.Exec(context.Background(), "drop table "+table)
+		require.NoError(t, err)
+	})
+	return table
+}
+
 func TestBatchInsertSourceErrors(t *testing.T) {
+	testCtx := t.Context()
+	config := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
+	config.BatchInsertPendingSize = 0 // Flush each row before asking the source for another.
+	config.DefaultQueryExecMode = QueryExecModeExec
+	observer := mustConnect(t, config)
+	t.Cleanup(func() { _ = observer.Close(context.Background()) })
+	skipIfBatchUnsupported(testCtx, t, observer)
+	table := createBatchInsertTestTable(t, observer)
+
 	for _, stage := range []string{"before Next", "Next", "Values", "end of source", "first Next error"} {
 		t.Run(stage, func(t *testing.T) {
-			config := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
-			config.BatchInsertPendingSize = 0
 			conn := mustConnect(t, config)
-			defer func() { require.NoError(t, conn.Close(context.Background())) }()
-			skipIfBatchUnsupported(context.Background(), t, conn)
-			_, err := conn.Exec(context.Background(), "recreate table batch_insert_source (id integer)")
-			require.NoError(t, err)
+			defer func() { require.NoError(t, conn.Close(testCtx)) }()
 
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(testCtx)
 			defer cancel()
 			sourceErr := operationerror.WithRetry(errors.New("source failed"), true)
 			calls := 0
@@ -241,32 +257,35 @@ func TestBatchInsertSourceErrors(t *testing.T) {
 				if stage == "first Next error" {
 					return nil, sourceErr
 				}
-				if calls == 1 {
-					return []any{1}, nil
+				if calls == 4 {
+					cancel()
+					if stage == "end of source" {
+						return nil, sourceErr
+					}
 				}
-				cancel()
-				if stage == "end of source" {
-					return nil, sourceErr
-				}
-				return []any{2}, nil
+				return []any{calls}, nil
 			}
 			source := BatchInsertFunc(next)
 			if stage == "Values" {
-				source = BatchInsertSlice(3, func(int) ([]any, error) { return next() })
+				source = BatchInsertSlice(4, func(int) ([]any, error) { return next() })
 			}
 			if stage == "before Next" {
 				conn.prepareTracer = cancelAfterBatchPrepare{cancel: cancel}
 			}
-			count, err := conn.BatchInsert(ctx, Identifier{"BATCH_INSERT_SOURCE"}, []string{"ID"}, source)
+			count, err := conn.BatchInsert(ctx, Identifier{table}, []string{"ID"}, source)
 			if stage == "first Next error" {
 				require.ErrorIs(t, err, sourceErr)
 				require.Equal(t, 1, calls)
+				require.False(t, conn.IsClosed())
+				require.False(t, conn.fbConn.ActiveTx())
+				require.Zero(t, countStatementHandlesForSQL(t, conn, `insert into "`+table+`" ("ID") values (?)`))
 			} else {
 				require.ErrorIs(t, err, context.Canceled)
+				require.True(t, conn.IsClosed(), "the canceled request cannot release the owned statement")
 				if stage == "before Next" {
 					require.Zero(t, calls)
 				} else {
-					require.Equal(t, 2, calls)
+					require.Equal(t, 4, calls)
 				}
 			}
 			if stage == "end of source" {
@@ -274,15 +293,52 @@ func TestBatchInsertSourceErrors(t *testing.T) {
 			}
 			require.Zero(t, count)
 			require.False(t, fbconn.SafeToRetry(err))
-			require.False(t, conn.IsClosed())
-			require.False(t, conn.fbConn.ActiveTx())
-			conn.prepareTracer = nil
-			require.Zero(t, countStatementHandlesForSQL(t, conn, `insert into "BATCH_INSERT_SOURCE" ("ID") values (?)`))
 			var stored int
-			require.NoError(t, conn.QueryRow(context.Background(), "select count(*) from batch_insert_source").Scan(&stored))
+			require.NoError(t, observer.QueryRow(testCtx, "select count(*) from "+table).Scan(&stored))
 			require.Zero(t, stored)
 		})
 	}
+}
+
+func TestBatchInsertCanceledAfterCommit(t *testing.T) {
+	ctx := t.Context()
+	config := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
+	config.BatchInsertPendingSize = 0
+	config.DefaultQueryExecMode = QueryExecModeExec
+	observer := mustConnect(t, config)
+	t.Cleanup(func() { _ = observer.Close(context.Background()) })
+	skipIfBatchUnsupported(ctx, t, observer)
+	table := createBatchInsertTestTable(t, observer)
+
+	conn := mustConnect(t, config)
+	defer func() { _ = conn.Close(ctx) }()
+	request, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var commitSent bool
+	var commandsAfterCancel []string
+	client := conn.FbConn().Client()
+	client.Trace(cleanupTraceFunc(func(p []byte) {
+		switch {
+		case request.Err() != nil && bytes.HasPrefix(p, []byte("C\t")):
+			commandsAfterCancel = append(commandsAfterCancel, string(p))
+		case bytes.Equal(p, []byte("C\tCommit\n")):
+			commitSent = true
+		case commitSent && bytes.HasPrefix(p, []byte("S\tResponse failure=false")):
+			commitSent = false
+			cancel()
+		}
+	}), fbproto.TracerOptions{SuppressTimestamps: true})
+	defer client.Untrace()
+
+	count, err := conn.BatchInsert(request, Identifier{table}, []string{"ID"}, BatchInsertRows([][]any{{1}, {2}}))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, commandsAfterCancel)
+	require.False(t, fbconn.SafeToRetry(err))
+	require.True(t, conn.IsClosed())
+	require.EqualValues(t, 2, count)
+	var stored int
+	require.NoError(t, observer.QueryRow(ctx, "select count(*) from "+table).Scan(&stored))
+	require.Equal(t, 2, stored)
 }
 
 func TestBatchInsertCleanupFailureClosesConnection(t *testing.T) {
