@@ -8,8 +8,10 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"strconv"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/firebirdsql/fbx/fbproto"
@@ -489,6 +491,23 @@ func (r *batchCancelReader) Read(p []byte) (int, error) {
 		r.cancel = nil
 	}
 	return r.Reader.Read(p)
+}
+
+func TestBatchSendCanceledWhileReadingSync(t *testing.T) {
+	var response bytes.Buffer
+	require.NoError(t, retryTestResponse(fbproto.NewXDRWriter(&response), fbproto.Isc_batch_too_big))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	syncReply := &batchCancelReader{Reader: iotest.ErrReader(os.ErrDeadlineExceeded), cancel: cancel}
+	b, _ := newBatchProtocolTest(t, io.MultiReader(&response, syncReply))
+
+	err := b.Send(ctx, [][]byte{{0, 0, 0, 1}})
+	var fbErr *FbError
+	require.ErrorAs(t, err, &fbErr)
+	require.Contains(t, fbErr.GdsCodes, fbproto.Isc_batch_too_big)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, SafeToRetry(err))
+	require.True(t, b.st.conn.IsClosed())
 }
 
 func TestBatchExecuteCancellation(t *testing.T) {

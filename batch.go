@@ -393,9 +393,9 @@ func (b *PreparedBatch) checkReady() error {
 // are no locally queued rows.
 //
 // An error before sending rows preserves the queue. If rows may have been sent,
-// Flush discards the local queue and attempts to cancel all server rows using a
-// separate, bounded context. Re-add the entire set after a successful reset;
-// if reset fails, retry Cancel or Close before further use.
+// Flush clears the local queue and uses ctx to discard all rows queued on the
+// server. After a successful reset, re-add the entire set. If the reset fails
+// and the connection is still open, call Cancel or Close with a fresh context.
 func (b *PreparedBatch) Flush(ctx context.Context) error {
 	if err := b.checkReady(); err != nil {
 		return err
@@ -462,9 +462,7 @@ func (b *PreparedBatch) resetAfterError(ctx context.Context, operationErr error)
 	if b.conn.IsClosed() {
 		return operationErr
 	}
-	cleanupCtx, cancel := cleanupContext(ctx)
-	defer cancel()
-	return operationerror.Join(operationErr, b.Cancel(cleanupCtx))
+	return operationerror.Join(operationErr, b.Cancel(ctx))
 }
 
 func (b *PreparedBatch) releaseWireResources(ctx context.Context) error {
