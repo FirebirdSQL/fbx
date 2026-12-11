@@ -1745,7 +1745,7 @@ func (fbConn *FbConn) internalPrepareTx(
 		})
 	}); err != nil {
 		fbConn.asyncClose()
-		return nil, err
+		return nil, normalizeTimeoutError(ctx, err)
 	}
 
 	msg, err := fbConn.receiveMessage()
@@ -1793,7 +1793,7 @@ func (fbConn *FbConn) internalPrepareTx(
 	err = fbConn.getInfoStatement(ctx, statementHandle, statementInfo.parseInfo)
 	if err != nil {
 		if fbConn.IsClosed() {
-			return nil, err
+			return nil, normalizeTimeoutError(ctx, err)
 		}
 		if cleanupErr := fbConn.freeStatementHandleLocked(ctx, statementHandle); cleanupErr != nil {
 			return nil, operationerror.Join(err, fmt.Errorf("free statement after prepare error: %w", cleanupErr))
@@ -1957,7 +1957,7 @@ func (fbConn *FbConn) ExecImmediateTx(ctx context.Context, tx *FBTransaction, sq
 		}
 		fbConn.unlock()
 		fbConn.asyncClose()
-		return operationerror.WithRetry(err, false)
+		return operationerror.WithRetry(normalizeTimeoutError(ctx, err), false)
 	}
 
 	msg, err := fbConn.receiveMessage()
@@ -3393,7 +3393,7 @@ func (fbConn *FbConn) startTransactionTPB(ctx context.Context, tpb []byte, locke
 		return fbConn.client.WriteMessage(&opTransaction)
 	}); err != nil {
 		fbConn.asyncClose()
-		return nil, err
+		return nil, normalizeTimeoutError(ctx, err)
 	}
 
 	msg, err := fbConn.receiveMessage()

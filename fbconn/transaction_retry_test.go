@@ -65,6 +65,67 @@ func retryTestResponse(w *fbproto.XDRWriter, code int) error {
 	return nil
 }
 
+func TestInterruptedSQLRequestWrite(t *testing.T) {
+	const sql = "update t set v = v + 1"
+	for _, op := range []struct {
+		name   string
+		opcode int
+		run    func(*FbConn, *FBTransaction, context.Context) error
+	}{
+		{"ExecImmediateTx", fbproto.Op_exec_immediate, func(conn *FbConn, tx *FBTransaction, ctx context.Context) error {
+			return conn.ExecImmediateTx(ctx, tx, sql)
+		}},
+		{"ExecParamsTx_prepare", fbproto.Op_allocate_statement, func(conn *FbConn, tx *FBTransaction, ctx context.Context) error {
+			return conn.ExecParamsTx(ctx, tx, sql, nil).Read().Err
+		}},
+		{"ExecImmediate_start_transaction", fbproto.Op_transaction, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
+			return conn.ExecImmediate(ctx, sql)
+		}},
+	} {
+		for _, cause := range []error{context.Canceled, context.DeadlineExceeded, os.ErrDeadlineExceeded} {
+			t.Run(op.name+"/"+cause.Error(), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					client, peer := net.Pipe()
+					defer func() { _ = peer.Close() }()
+					conn := newDetachTestConn(client)
+					encoding, err := fbproto.NewEncoding("UTF8")
+					require.NoError(t, err)
+					conn.Encoding = encoding
+					tx := &FBTransaction{Connection: conn, Handle: 42}
+					ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+					defer cancel()
+					done := make(chan error, 1)
+					go func() { done <- op.run(conn, tx, ctx) }()
+
+					opcode, err := fbproto.NewXDRReader(peer).ReadInt32()
+					require.NoError(t, err)
+					require.Equal(t, op.opcode, opcode)
+					switch cause {
+					case context.Canceled:
+						cancel()
+					case context.DeadlineExceeded:
+						time.Sleep(time.Second)
+					case os.ErrDeadlineExceeded:
+						require.NoError(t, client.SetWriteDeadline(time.Now()))
+					}
+					synctest.Wait()
+					select {
+					case err := <-done:
+						require.ErrorIs(t, err, cause)
+						require.False(t, SafeToRetry(err))
+						require.True(t, conn.IsClosed())
+						if cause == os.ErrDeadlineExceeded {
+							require.NoError(t, ctx.Err())
+						}
+					default:
+						t.Fatal("still waiting for the peer after the interrupted write")
+					}
+				})
+			})
+		}
+	}
+}
+
 func TestInternalCommitLostReplyDisallowsRetry(t *testing.T) {
 	conn, tx, server := retryTestTransaction(t)
 	done := make(chan error, 1)
