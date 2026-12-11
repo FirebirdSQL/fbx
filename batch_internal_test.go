@@ -553,23 +553,113 @@ func TestPrepareBatchConnectionScopeClosesMetadataTransaction(t *testing.T) {
 }
 
 func TestPrepareBatchRejectClosesMetadataTransaction(t *testing.T) {
-	ctx := context.Background()
+	config := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		prepared bool
+	}{
+		{name: "server rejects SQL", sql: "invalid batch SQL"},
+		{name: "driver rejects statement", sql: "select cast(? as integer) from rdb$database", prepared: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			conn := mustConnect(t, config)
+			defer func() { require.NoError(t, conn.Close(ctx)) }()
 
-	conn := mustConnect(t, mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE")))
+			prepareCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			conn.prepareTracer = cancelAfterBatchPrepare{cancel: cancel}
+			var trace bytes.Buffer
+			conn.FbConn().Client().Trace(&trace, fbproto.TracerOptions{SuppressTimestamps: true})
+			defer conn.FbConn().Client().Untrace()
+
+			batch, err := conn.PrepareBatch(prepareCtx, tc.sql)
+			require.ErrorIs(t, prepareCtx.Err(), context.Canceled)
+			require.Nil(t, batch)
+			require.False(t, conn.fbConn.ActiveTx())
+			if tc.prepared {
+				require.ErrorContains(t, err, "batch supports only insert, update, and delete statements without result sets")
+				require.ErrorIs(t, err, context.Canceled)
+				require.False(t, fbconn.SafeToRetry(err))
+				require.NotContains(t, trace.String(), "C\tFreeStatement\n")
+				require.True(t, conn.IsClosed())
+			} else {
+				var serverErr *fbconn.FbError
+				require.ErrorAs(t, err, &serverErr)
+				require.NotErrorIs(t, err, context.Canceled)
+				require.NoError(t, conn.Ping(ctx))
+			}
+		})
+	}
+}
+
+func TestTxPrepareBatchCanceledWhileFreeingRejectedStatement(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 30*time.Second)
+	defer stop()
+	config := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
+	config.DefaultQueryExecMode = QueryExecModeExec
+	observer := mustConnect(t, config)
+	defer func() { _ = observer.Close(ctx) }()
+	table := fmt.Sprintf("FBX_PB_PREP_%X", time.Now().UnixNano())
+	_, err := observer.Exec(ctx, "create table "+table+" (id integer primary key)")
+	require.NoError(t, err)
 	defer func() {
-		err := conn.Close(ctx)
+		_, err := observer.Exec(ctx, "drop table "+table)
 		require.NoError(t, err)
 	}()
+	insert := "insert into " + table + " (id) values (?)"
 
-	for _, sql := range []string{"select cast(? as integer) from rdb$database", "invalid batch SQL"} {
-		prepareCtx, cancel := context.WithCancel(ctx)
-		conn.prepareTracer = cancelAfterBatchPrepare{cancel: cancel}
-		_, err := conn.PrepareBatch(prepareCtx, sql)
-		cancel()
-		require.Error(t, err)
-		require.NotErrorIs(t, err, context.Canceled, "cleanup must preserve the preparation or validation error")
-		require.False(t, conn.fbConn.ActiveTx())
-		require.False(t, conn.IsClosed(), "cleanup after cancellation must preserve a healthy connection")
+	for id, tc := range []struct {
+		name        string
+		sql         string
+		syntaxError bool
+	}{
+		{name: "driver rejects statement", sql: "select cast(? as integer) from rdb$database"},
+		{name: "server rejects SQL", sql: "invalid batch SQL", syntaxError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, wire := connectWithPartialStatementWrite(t, config)
+			defer func() { _ = conn.Close(ctx) }()
+			tx, err := conn.Begin(ctx)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback(ctx) }()
+			_, err = tx.Exec(ctx, insert, id)
+			require.NoError(t, err)
+
+			request, cancel := context.WithCancel(ctx)
+			defer cancel()
+			client := conn.FbConn().Client()
+			client.Trace(cleanupTraceFunc(func(p []byte) {
+				if bytes.Equal(p, []byte("C\tFreeStatement\n")) {
+					wire.holdNext = true
+				}
+			}), fbproto.TracerOptions{SuppressTimestamps: true})
+			defer client.Untrace()
+			var guard *time.Timer
+			wire.onPartial = func() {
+				cancel()
+				guard = time.AfterFunc(4*time.Second, func() { _ = wire.pipe.Close() })
+			}
+			batch, err := tx.PrepareBatch(request, tc.sql)
+			require.NotNil(t, guard)
+			require.True(t, guard.Stop(), "PrepareBatch kept waiting for FreeStatement after cancellation")
+			require.Nil(t, batch)
+			if tc.syntaxError {
+				var serverErr *fbconn.FbError
+				require.ErrorAs(t, err, &serverErr)
+				require.Equal(t, "42000", serverErr.SQLState())
+			} else {
+				require.ErrorContains(t, err, "batch supports only insert, update, and delete statements without result sets")
+			}
+			require.ErrorIs(t, err, context.Canceled)
+			require.False(t, fbconn.SafeToRetry(err))
+			require.True(t, conn.IsClosed())
+			require.ErrorIs(t, tx.Commit(ctx), fbconn.ErrConnClosed)
+			// The same key can be inserted once Firebird rolls back the disconnected transaction.
+			_, err = observer.Exec(ctx, insert, id)
+			require.NoError(t, err)
+		})
 	}
 }
 

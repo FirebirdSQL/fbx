@@ -1780,7 +1780,7 @@ func (fbConn *FbConn) internalPrepareTx(
 		if fbConn.IsClosed() {
 			return nil, err
 		}
-		if cleanupErr := fbConn.freeStatementHandleLocked(statementHandle); cleanupErr != nil {
+		if cleanupErr := fbConn.freeStatementHandleLocked(ctx, statementHandle); cleanupErr != nil {
 			return nil, operationerror.Join(err, fmt.Errorf("free statement after prepare error: %w", cleanupErr))
 		}
 		return nil, err
@@ -1795,7 +1795,7 @@ func (fbConn *FbConn) internalPrepareTx(
 		if fbConn.IsClosed() {
 			return nil, err
 		}
-		if cleanupErr := fbConn.freeStatementHandleLocked(statementHandle); cleanupErr != nil {
+		if cleanupErr := fbConn.freeStatementHandleLocked(ctx, statementHandle); cleanupErr != nil {
 			return nil, operationerror.Join(err, fmt.Errorf("free statement after prepare error: %w", cleanupErr))
 		}
 		return nil, err
@@ -1840,7 +1840,7 @@ func (fbConn *FbConn) internalPrepareTx(
 			if fbConn.IsClosed() {
 				return nil, err
 			}
-			if cleanupErr := fbConn.freeStatementHandleLocked(statementHandle); cleanupErr != nil {
+			if cleanupErr := fbConn.freeStatementHandleLocked(ctx, statementHandle); cleanupErr != nil {
 				return nil, operationerror.Join(err, fmt.Errorf("free statement after prepare error: %w", cleanupErr))
 			}
 			return nil, err
@@ -1851,7 +1851,7 @@ func (fbConn *FbConn) internalPrepareTx(
 			err = attachArrayMetadata(desc.Parameters, arrays, "parameter")
 		}
 		if err != nil {
-			if cleanupErr := fbConn.freeStatementHandleLocked(statementHandle); cleanupErr != nil {
+			if cleanupErr := fbConn.freeStatementHandleLocked(ctx, statementHandle); cleanupErr != nil {
 				return nil, operationerror.Join(err, fmt.Errorf("free statement after prepare error: %w", cleanupErr))
 			}
 			return nil, err

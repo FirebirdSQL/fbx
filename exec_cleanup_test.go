@@ -237,6 +237,28 @@ func (c *partialStatementWrite) Write(p []byte) (int, error) {
 	return n + blocked, err
 }
 
+func connectWithPartialStatementWrite(t *testing.T, config *ConnConfig) (*Conn, *partialStatementWrite) {
+	t.Helper()
+	pipe, peer := net.Pipe()
+	t.Cleanup(func() {
+		_ = pipe.Close()
+		_ = peer.Close()
+	})
+	wire := &partialStatementWrite{pipe: pipe}
+	cfg := config.Copy()
+	cfg.WireCompression = false
+	dial := cfg.DialFunc
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		raw, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		wire.Conn = raw
+		return wire, nil
+	}
+	return mustConnect(t, cfg), wire
+}
+
 func TestExecCanceledWhileFreeingTemporaryStatement(t *testing.T) {
 	dsn := os.Getenv("FBX_TEST_DATABASE")
 	if dsn == "" {
@@ -271,22 +293,7 @@ func TestExecCanceledWhileFreeingTemporaryStatement(t *testing.T) {
 		{name: "Conn.Exec_BatchRows", id: 5, batch: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := config.Copy()
-			cfg.WireCompression = false
-			pipe, peer := net.Pipe()
-			defer func() { _ = pipe.Close() }()
-			defer func() { _ = peer.Close() }()
-			wire := &partialStatementWrite{pipe: pipe}
-			dial := cfg.DialFunc
-			cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				raw, err := dial(ctx, network, addr)
-				if err != nil {
-					return nil, err
-				}
-				wire.Conn = raw
-				return wire, nil
-			}
-			conn := mustConnect(t, cfg)
+			conn, wire := connectWithPartialStatementWrite(t, config)
 			defer func() { _ = conn.Close(ctx) }()
 			if tc.batch {
 				skipIfBatchUnsupported(ctx, t, conn)
@@ -327,7 +334,7 @@ func TestExecCanceledWhileFreeingTemporaryStatement(t *testing.T) {
 					cancel()
 				}
 				// Bound a broken implementation that keeps waiting for the peer.
-				release = time.AfterFunc(4*time.Second, func() { _ = peer.Close() })
+				release = time.AfterFunc(4*time.Second, func() { _ = wire.pipe.Close() })
 			}
 			var err error
 			switch {

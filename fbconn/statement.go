@@ -534,9 +534,13 @@ func (st *Statement) CloseCursor(ctx context.Context) error {
 // freeStatementHandleLocked sends op_free_statement DSQL_drop for a raw server-side
 // statement handle that has no corresponding *Statement Go object yet. Caller must
 // hold the conn lock. On any wire error the conn is asyncClose'd.
-func (fbConn *FbConn) freeStatementHandleLocked(handle int) error {
+func (fbConn *FbConn) freeStatementHandleLocked(ctx context.Context, handle int) error {
 	if fbConn.IsClosed() {
 		return ErrConnClosed
+	}
+	if err := ctx.Err(); err != nil {
+		fbConn.asyncClose()
+		return err
 	}
 	if err := fbConn.withWriteLockAndFlush(func() error {
 		return fbConn.client.WriteMessage(&fbproto.OpFreeStatement{
@@ -545,7 +549,7 @@ func (fbConn *FbConn) freeStatementHandleLocked(handle int) error {
 		})
 	}); err != nil {
 		fbConn.asyncClose()
-		return err
+		return normalizeTimeoutError(ctx, err)
 	}
 	return nil
 }
