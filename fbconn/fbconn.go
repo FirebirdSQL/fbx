@@ -2411,7 +2411,7 @@ type ResultReader struct {
 
 	fieldDescriptions []FieldDescription
 	rowValues         [][]byte
-	bufferedRows      []bufferedRow
+	bufferedRowCount  int
 	bufferedCols      []bufferedCol
 	bufferedArena     []byte
 	bufferedNext      int
@@ -2438,10 +2438,6 @@ type ResultReader struct {
 }
 
 const bufferedColNullLength = -1
-
-type bufferedRow struct {
-	colStart int
-}
 
 type bufferedCol struct {
 	start  int
@@ -2703,7 +2699,7 @@ func (rr *ResultReader) finishDeferredExecute() error {
 }
 
 func (rr *ResultReader) popBufferedRow() bool {
-	if rr.bufferedNext >= len(rr.bufferedRows) {
+	if rr.bufferedNext >= rr.bufferedRowCount {
 		return false
 	}
 
@@ -2714,8 +2710,9 @@ func (rr *ResultReader) popBufferedRow() bool {
 		rr.rowValues = rr.rowValues[:colCount]
 	}
 
-	row := rr.bufferedRows[rr.bufferedNext]
-	cols := rr.bufferedCols[row.colStart : row.colStart+colCount]
+	// Each row has the same number of columns, so its offset is implicit.
+	start := rr.bufferedNext * colCount
+	cols := rr.bufferedCols[start : start+colCount]
 	for i := 0; i < colCount; i++ {
 		col := cols[i]
 		if col.length == bufferedColNullLength {
@@ -2732,10 +2729,33 @@ func (rr *ResultReader) popBufferedRow() bool {
 	}
 
 	rr.bufferedNext++
-	if rr.bufferedNext == len(rr.bufferedRows) {
+	if rr.bufferedNext == rr.bufferedRowCount {
 		rr.clearBufferedFetch()
 	}
 	return true
+}
+
+func (rr *ResultReader) receiveFetchRow() ([][]byte, bool) {
+	row, msg, err := rr.fbConn.client.ReceiveRowValues(rr.statementDescription.StatementInfo.FieldDescriptors)
+	if err == nil {
+		err = rr.fbConn.handleServerMessage(msg)
+	}
+	if err != nil {
+		rr.fbConn.asyncCloseAfterRead(err)
+		rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(rr.ctx, err))
+		return nil, false
+	}
+	switch m := msg.(type) {
+	case *fbproto.OpFetchResponse:
+		rr.fetchResp = m
+	case *fbproto.ErrorResponse:
+		rr.concludeCommand(QueryStatus{}, ErrorResponseToFbError(m))
+		return nil, false
+	default:
+		panic(fmt.Sprintf("wrong response message type %T instead expected OpFetchResponse or ErrorResponse", m))
+	}
+	rr.rowsFetched++
+	return row, true
 }
 
 func (rr *ResultReader) bufferCurrentFetchRows() bool {
@@ -2748,36 +2768,26 @@ func (rr *ResultReader) bufferCurrentFetchRows() bool {
 		id       int64
 	}
 	var arrays []pendingArray
+	colCount := len(rr.fieldDescriptions)
 	for rr.fetchResp.MoreRows() {
-		row, msg, err := rr.fbConn.receiveSQLData(rr.statementDescription.StatementInfo.FieldDescriptors)
-		if err != nil {
-			rr.fbConn.asyncCloseAfterRead(err)
-			rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(rr.ctx, err))
+		row, ok := rr.receiveFetchRow()
+		if !ok {
 			return false
 		}
-		switch m := msg.(type) {
-		case *fbproto.OpFetchResponse:
-			rr.fetchResp = m
-		case *fbproto.ErrorResponse:
-			rr.concludeCommand(QueryStatus{}, ErrorResponseToFbError(m))
-			return false
-		default:
-			panic(fmt.Sprintf("wrong response message type %T instead expected OpFetchResponse or ErrorResponse", m))
-		}
-
-		rr.rowsFetched++
-		rr.bufferedRows = append(rr.bufferedRows, bufferedRow{colStart: len(rr.bufferedCols)})
+		rr.bufferedRowCount++
+		rowStart := len(rr.bufferedCols)
+		rr.bufferedCols = slices.Grow(rr.bufferedCols, colCount)[:rowStart+colCount]
 		for i := range rr.fieldDescriptions {
-			value := row.RowData[i]
+			value := row[i]
 			field := &rr.fieldDescriptions[i]
 			if IsArrayType(field.Type) {
 				if len(value) > 0 {
 					id := int64(binary.BigEndian.Uint64(value))
-					arrays = append(arrays, pendingArray{len(rr.bufferedCols), field.ArrayData, id})
+					arrays = append(arrays, pendingArray{rowStart + i, field.ArrayData, id})
 				}
 				value = nil
 			}
-			rr.bufferedCols = append(rr.bufferedCols, rr.storeValue(value))
+			rr.bufferedCols[rowStart+i] = rr.storeValue(value)
 		}
 	}
 	rr.eoc = rr.fetchResp.EndOfCursor()
@@ -2794,7 +2804,7 @@ func (rr *ResultReader) bufferCurrentFetchRows() bool {
 }
 
 func (rr *ResultReader) clearBufferedFetch() {
-	rr.bufferedRows = rr.bufferedRows[:0]
+	rr.bufferedRowCount = 0
 	rr.bufferedCols = rr.bufferedCols[:0]
 	rr.bufferedArena = rr.bufferedArena[:0]
 	rr.bufferedNext = 0
@@ -2805,22 +2815,9 @@ func (rr *ResultReader) drainCurrentFetch() {
 		return
 	}
 	for rr.fetchResp.MoreRows() {
-		_, msg, err := rr.fbConn.receiveSQLData(rr.statementDescription.StatementInfo.FieldDescriptors)
-		if err != nil {
-			rr.fbConn.asyncCloseAfterRead(err)
-			rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(rr.ctx, err))
+		if _, ok := rr.receiveFetchRow(); !ok {
 			return
 		}
-		switch m := msg.(type) {
-		case *fbproto.OpFetchResponse:
-			rr.fetchResp = m
-		case *fbproto.ErrorResponse:
-			rr.concludeCommand(QueryStatus{}, ErrorResponseToFbError(m))
-			return
-		default:
-			panic(fmt.Sprintf("wrong response message type %T instead expected OpFetchResponse or ErrorResponse", m))
-		}
-		rr.rowsFetched++
 	}
 	if rr.fetchResp.EndOfCursor() {
 		rr.eoc = true
@@ -3011,7 +3008,7 @@ func (rr *ResultReader) concludeCommand(queryStatus QueryStatus, err error) {
 
 	rr.queryStatus = queryStatus
 	rr.rowValues = nil
-	rr.bufferedRows = nil
+	rr.bufferedRowCount = 0
 	rr.bufferedCols = nil
 	rr.bufferedArena = nil
 	rr.commandConcluded = true

@@ -359,21 +359,37 @@ func (c *Client) ReceiveMessage() (ServerMessage, error) {
 	return msg, nil
 }
 
+// ReceiveSQLData returns new SQLData and BitSet headers. RowData and the null
+// bits borrow the client's buffers until the next SQL data read.
 func (c *Client) ReceiveSQLData(row []FieldDescriptor) (*SQLData, ServerMessage, error) {
-	sqlData, err := ReadRowData(c.xdrReader, row, &c.rowScratch)
+	values, nulls, msg, err := c.receiveRowData(row)
 	if err != nil {
 		return nil, nil, err
 	}
+	return &SQLData{Nulls: &nulls, RowData: values, RowDescriptor: row}, msg, nil
+}
 
-	if c.tracer != nil {
-		c.tracer.traceRowData('S', sqlData, len(row))
+// ReceiveRowValues receives row values and the following server message.
+// The returned values borrow the client's buffers until the next SQL data read.
+// The returned message may be overwritten by subsequent message reads.
+func (c *Client) ReceiveRowValues(row []FieldDescriptor) ([][]byte, ServerMessage, error) {
+	values, _, msg, err := c.receiveRowData(row)
+	return values, msg, err
+}
+
+func (c *Client) receiveRowData(row []FieldDescriptor) ([][]byte, BitSet, ServerMessage, error) {
+	values, nulls, err := readRowData(c.xdrReader, row, &c.rowScratch)
+	if err != nil {
+		return nil, BitSet{}, nil, err
 	}
-
+	if c.tracer != nil {
+		c.tracer.traceRowData('S', &SQLData{Nulls: &nulls, RowData: values, RowDescriptor: row}, len(row))
+	}
 	msg, err := c.ReceiveMessage()
 	if err != nil {
-		return nil, nil, err
+		return nil, BitSet{}, nil, err
 	}
-	return sqlData, msg, nil
+	return values, nulls, msg, nil
 }
 
 func (c *Client) Trace(w io.Writer, options TracerOptions) {
