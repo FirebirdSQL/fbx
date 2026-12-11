@@ -299,28 +299,142 @@ var availableParams = map[string]bool{
 	"pool_min_conns":                true,
 }
 
-// ParseConfig builds a *Config from connString.
+// ParseConfig builds a [*Config] from connString.
 //
 // connString may be:
-// - URL format (firebird:// or firebirdsql://)
-// - keyword/value format (key=value pairs separated by spaces)
+//
+//  - URL format (firebird:// or firebirdsql://)
+//  - keyword/value format (key=value pairs separated by spaces)
 //
 // connString may also be empty to only read from the environment and defaults.
-//
+// Connection string values override environment variables, which override built-in defaults.
 // Defaults come from defaultSettings (e.g. host=localhost, port=3050).
+//
+// ParseConfig recognizes the following connection parameters:
+//
+//   - host: database server IPv4 or IPv6 address or hostname (default localhost).
+//     Multiple hosts may be separated by commas. IPv6 addresses in URLs must be enclosed in square brackets.
+//     An absolute path selects a Unix domain socket. The driver ignores port
+//     for socket connections.
+//
+//   - port: integer from 1 to 65535 (default 3050). A single port value in keyword/value
+//     format or in the URL query applies to all hosts. A comma-separated port list must
+//     have one entry per host. In a multi-host URL, a port written next to a host applies
+//     only to that host. Omitted ports use 3050 even when FBPORT is set. A port query
+//     parameter overrides the ports specified next to the hosts.
+//
+//   - database (alias dbname): database file path on the server or database alias.
+//
+//   - create_database (aliases createdb, create_db): boolean (default false).
+//     If true, create the database instead of attaching to an existing database.
+//
+//   - page_size: requested database page size in bytes: 4096, 8192, 16384, or 32768.
+//     Only used when creating a database. When both page_size and the page size
+//     tag in [Config.DPB] are omitted, the server uses its default page size.
+//
+//   - user: database username.
+//
+//   - password: database user password.
+//
+//   - connect_timeout: non-negative integer number of seconds, from 0 to 9223372036 (default 0).
+//     Zero adds no connection timeout; the caller's context still applies.
+//
+//   - auth_plugin_list: ordered list of authentication plugins, separated by commas,
+//     semicolons, or whitespace (default Srp256,Srp,Srp224,Srp384,Srp512,Legacy_Auth).
+//     Additional authentication plugins can be added.
+//
+//   - system_user: client OS username (default the current OS account name).
+//     On Windows, the default username has its DOMAIN\ or machine-name prefix removed.
+//
+//   - wire_crypt: boolean allowing wire encryption negotiation (default true).
+//     Encryption depends on the negotiated authentication and cryptographic plugins.
+//
+//   - wire_compression (aliases wire_compress, wireCompression): boolean requesting
+//     network traffic compression (default false). Compression is enabled if negotiated with the server.
+//
+//   - system_host: client machine name reported to the server (default the name returned by [os.Hostname]).
+//
+//   - client_version: client version reported to the server (default the build version
+//     of the application's main Go module).
+//
+//   - encoding: case-sensitive connection character set: NONE, OCTETS, ASCII,
+//     UNICODE_FSS, UTF8, or CS_dynamic (default UTF8).
+//
+//   - set_db_charset: case-sensitive default character set for a database being
+//     created (default UTF8). Accepts the same character set names as encoding
+//     and is configured independently of the connection character set.
+//     Only used when creating a database.
+//
+//   - default_transaction_read_only: boolean (default false). If true, automatically
+//     created internal transactions use READ ONLY mode. Explicit Begin/BeginTx transactions are unaffected.
+//
+//   - default_transaction_isolation: default isolation level for implicit
+//     transactions, including autocommit, and for explicit transactions started
+//     without an isolation level. Supported values are read_committed,
+//     repeatable_read, and serializable. The aliases "read committed" and
+//     "repeatable read" are also accepted. An empty value (the default) uses the
+//     server's default isolation level. An explicitly specified isolation level
+//     takes precedence. Raw TPBs and SQL transaction commands are passed through
+//     unchanged.
+//
+//   - autocommit: boolean (default true). Automatically commit successful internal
+//     transactions; query transactions are committed when their results are closed or fully read.
+//     If false, use [FbConn.Commit] or [FbConn.Rollback]. Explicit transactions are unaffected.
+//     The database/sql adapter requires autocommit=true; use [database/sql.Tx] for explicit transactions there.
+//
+//   - blob_buffer_size: BLOB chunk buffer size in bytes, from 1 to 65535 (default 16384).
+//
+//   - use_stream_blobs (alias useStreamBlobs): boolean selecting stream BLOBs when true
+//     and segmented BLOBs when false (default true).
+//
+//   - max_inline_blob_size (alias isc_dpb_max_inline_blob_size): maximum inline BLOB
+//     size in bytes, from 0 to 2147483647 (default 65536). Zero disables inline BLOBs.
+//     Requires server support for inline BLOBs; server limits may further restrict the size.
+//
+//   - max_blob_cache_size (alias isc_dpb_max_blob_cache_size): maximum total size of
+//     cached inline BLOB contents per connection in bytes, from 0 to 2147483647 (default 10485760).
+//     Zero disables the cache. New BLOBs are not cached when there is insufficient space.
+//
+//   - fetch_batch_size: number of rows requested in a single fetch, from 1 to 2147483647 (default 400).
+//
+//   - target_session_attrs: connection attribute check: primary, replica, prefer-replica,
+//     read-only, read-write, or any (default any). The primary and replica values require
+//     the corresponding replication role. Prefer-replica falls back to a primary if no replica is available.
+//     These replication checks require replication to be configured on the server.
+//     read-only and read-write check the current transaction's access mode; they do not change it.
+//     any disables the attribute check.
+//
+//   - role: SQL role requested for the connection.
+//
+//   - application_name: client application name reported to the server (default the
+//     executable path from [os.Executable], truncated to 255 bytes, or "fbx" if the path is unavailable).
+//
+//   - search_path: comma-separated list of schemas used to resolve unqualified object names.
+//     Supported by server version 6 or later. Earlier server versions silently
+//     ignore this parameter during connection setup without causing an error.
+//
+//   - timezone: session time zone, specified as an offset such as +03:00 or a time zone
+//     name recognized by the server, such as America/New_York. The default is determined by the server.
+//     Supported by server version 4 or later.
+//
+// An explicit empty value for search_path or timezone is sent as an empty
+// string in the DPB. If either parameter is omitted, ParseConfig leaves it
+// unset and the driver skips adding its DPB tag.
+//
+// Boolean parameters accept the forms supported by [strconv.ParseBool]. Invalid boolean
+// values fall back to the corresponding parameter's default.
 //
 // Examples:
 //
 //	# Keyword/Value
 //	user=sysdba password=masterkey host=localhost port=3050 database=employee.fdb
 //	user=sysdba password=masterkey host=/run/firebird/firebird.sock database=employee
-//	user=sysdba password=masterkey host=localhost port=3050 database=new.fdb create_database=true
+//	user=sysdba password=masterkey host=localhost port=3050 database=new.fdb create_database=true set_db_charset=UTF8 page_size=8192
 //
-// # URL
-//
+//	# URL
 //	firebird://sysdba:masterkey@localhost:3050/employee.fdb
 //	firebird://sysdba:masterkey@/employee?host=/run/firebird/firebird.sock
-//	firebird://sysdba:masterkey@localhost:3050/new.fdb?create_database=true
+//	firebird://sysdba:masterkey@localhost:3050/new.fdb?create_database=true&set_db_charset=UTF8&page_size=8192
 //
 // ParseConfig recognizes the following environment variables (and their equivalents in the connection string):
 //
@@ -329,10 +443,10 @@ var availableParams = map[string]bool{
 //	FBTARGETSESSIONATTRS, FBSEARCHPATH
 //
 // Recognized parameters intended for the higher-level fbx and fbxpool parsers are
-// preserved in Config.AdditionalParams for those parsers to consume. Unknown parameters return an error.
+// preserved in [Config.AdditionalParams] for those parsers to consume. Unknown parameters return an error.
 //
 // Multiple hosts/ports may be specified using comma-separated values; they will be tried in order.
-// This is exposed via Config.Fallbacks and can be used for HA / failover.
+// This is exposed via [Config.Fallbacks] and can be used for HA / failover.
 func ParseConfig(connString string) (*Config, error) {
 	var parseConfigOptions ParseConfigOptions
 	return ParseConfigWithOptions(connString, parseConfigOptions)
