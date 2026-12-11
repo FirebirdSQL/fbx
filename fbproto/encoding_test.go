@@ -21,8 +21,8 @@ func TestEncodeString(t *testing.T) {
 	}{
 		{name: "NONE", charset: "NONE", input: "raw\x00\xff", want: "raw\x00\xff"},
 		{name: "custom encoder with NONE", charset: "NONE", encoder: charmap.ISO8859_1.NewEncoder(), input: "café", want: "caf\xe9"},
-		{name: "UTF8", charset: "UTF8", input: "Привет", want: "Привет"},
-		{name: "WIN1251", charset: "WIN1251", encoder: charmap.Windows1251.NewEncoder(), input: "Привет", want: "\xcf\xf0\xe8\xe2\xe5\xf2"},
+		{name: "UTF8", charset: "UTF8", input: "café €", want: "café €"},
+		{name: "WIN1251", charset: "WIN1251", encoder: charmap.Windows1251.NewEncoder(), input: "Price: €10", want: "Price: \x8810"},
 	}
 
 	for _, tt := range tests {
