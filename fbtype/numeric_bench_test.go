@@ -17,6 +17,7 @@ func BenchmarkNumberTextBytes(b *testing.B) {
 		{name: "NegativeInteger", Int: big.NewInt(-12345)},
 		{name: "PositiveExponent", Int: big.NewInt(12345), exp: 3},
 		{name: "LargePositiveExponent", Int: big.NewInt(12345), exp: 34},
+		{name: "NegativeWithLargePositiveExponent", Int: big.NewInt(-1), exp: 37},
 		{name: "NegativeExponent", Int: big.NewInt(12345), exp: -2},
 		{name: "ScaledZero", Int: big.NewInt(0), exp: -2},
 		{name: "NegativeAmount", Int: big.NewInt(-1999), exp: -2},

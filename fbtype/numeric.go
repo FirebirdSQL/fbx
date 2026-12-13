@@ -331,9 +331,10 @@ func (n Numeric) numberTextBytes() []byte {
 		return n.Int.Append(nil, 10)
 	}
 
+	signLen := max(-sign, 0)
 	maxDigitCount := (n.Int.BitLen() + 2) / 3
 	if exponent > 0 {
-		buf := make([]byte, 0, maxDigitCount+int(exponent))
+		buf := make([]byte, 0, signLen+maxDigitCount+int(exponent))
 		buf = n.Int.Append(buf, 10)
 		for range exponent {
 			buf = append(buf, '0')
@@ -341,7 +342,6 @@ func (n Numeric) numberTextBytes() []byte {
 		return buf
 	}
 
-	signLen := max(-sign, 0)
 	scale := -exponent
 	capacity := signLen + max(maxDigitCount+1, int(scale+2))
 	buf := n.Int.Append(make([]byte, 0, capacity), 10)
@@ -356,7 +356,7 @@ func (n Numeric) numberTextBytes() []byte {
 	}
 
 	digitsWithoutSign := buf[signLen:]
-	buf = buf[:capacity]
+	buf = buf[:signLen+2+int(scale)]
 	digitsStartIndex := signLen + 2 + int(scale-digitCount)
 	copy(buf[digitsStartIndex:], digitsWithoutSign)
 	buf[signLen] = '0'

@@ -709,6 +709,16 @@ func TestNumericScanScientificExact(t *testing.T) {
 			want: "0.001234567890123456789",
 		},
 		{
+			name: "negative fraction without leading fractional zeros",
+			src:  "-1234e-4",
+			want: "-0.1234",
+		},
+		{
+			name: "fraction with one leading zero at maximum scale",
+			src:  strings.Repeat("9", 37) + "e-38",
+			want: "0.0" + strings.Repeat("9", 37),
+		},
+		{
 			name: "trailing zeros preserved",
 			src:  "1.2300e2",
 			want: "123.00",
