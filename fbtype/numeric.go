@@ -328,14 +328,22 @@ func (n Numeric) numberTextBytes() []byte {
 		return buf
 	}
 	if exponent == 0 {
-		return n.Int.Append(nil, 10)
+		if n.Int.IsInt64() {
+			return strconv.AppendInt(nil, n.Int.Int64(), 10)
+		} else {
+			return n.Int.Append(nil, 10)
+		}
 	}
 
 	signLen := max(-sign, 0)
 	maxDigitCount := (n.Int.BitLen() + 2) / 3
 	if exponent > 0 {
-		buf := make([]byte, 0, signLen+maxDigitCount+int(exponent))
-		buf = n.Int.Append(buf, 10)
+		var buf []byte
+		if n.Int.IsInt64() {
+			buf = strconv.AppendInt(make([]byte, 0, signLen+maxDigitCount+int(exponent)), n.Int.Int64(), 10)
+		} else {
+			buf = n.Int.Append(make([]byte, 0, signLen+maxDigitCount+int(exponent)), 10)
+		}
 		for range exponent {
 			buf = append(buf, '0')
 		}
@@ -344,7 +352,12 @@ func (n Numeric) numberTextBytes() []byte {
 
 	scale := -exponent
 	capacity := signLen + max(maxDigitCount+1, int(scale+2))
-	buf := n.Int.Append(make([]byte, 0, capacity), 10)
+	var buf []byte
+	if n.Int.IsInt64() {
+		buf = strconv.AppendInt(make([]byte, 0, capacity), n.Int.Int64(), 10)
+	} else {
+		buf = n.Int.Append(make([]byte, 0, capacity), 10)
+	}
 
 	digitCount := int64(len(buf) - signLen)
 	if digitCount > scale {
