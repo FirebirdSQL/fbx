@@ -82,6 +82,25 @@ func TestInterruptedSQLRequestWrite(t *testing.T) {
 		{"ExecImmediate_start_transaction", fbproto.Op_transaction, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
 			return conn.ExecImmediate(ctx, sql)
 		}},
+		// Small requests block in Flush. Filling the buffer forces a write inside WriteMessage.
+		{"GetSlice/flush", fbproto.Op_get_slice, func(conn *FbConn, tx *FBTransaction, ctx context.Context) error {
+			_, err := conn.getArray(ctx, tx, 1, fbproto.Isc_blr_long, 4, 4, nil)
+			return err
+		}},
+		{"GetSlice/write", fbproto.Op_get_slice, func(conn *FbConn, tx *FBTransaction, ctx context.Context) error {
+			sdl := make([]byte, conn.writer.Size())
+			_, err := conn.getArray(ctx, tx, 1, fbproto.Isc_blr_long, 4, 4, sdl)
+			return err
+		}},
+		{"PutSlice/flush", fbproto.Op_put_slice, func(conn *FbConn, tx *FBTransaction, ctx context.Context) error {
+			_, err := conn.putArray(ctx, tx, []byte{0, 0, 0, 1}, 4, nil)
+			return err
+		}},
+		{"PutSlice/write", fbproto.Op_put_slice, func(conn *FbConn, tx *FBTransaction, ctx context.Context) error {
+			data := make([]byte, conn.writer.Size())
+			_, err := conn.putArray(ctx, tx, data, len(data), nil)
+			return err
+		}},
 	} {
 		for _, cause := range []error{context.Canceled, context.DeadlineExceeded, os.ErrDeadlineExceeded} {
 			t.Run(op.name+"/"+cause.Error(), func(t *testing.T) {
@@ -95,6 +114,10 @@ func TestInterruptedSQLRequestWrite(t *testing.T) {
 					tx := &FBTransaction{Connection: conn, Handle: 42}
 					ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 					defer cancel()
+					if op.opcode == fbproto.Op_get_slice || op.opcode == fbproto.Op_put_slice {
+						conn.contextWatcher.Watch(ctx)
+						defer conn.contextWatcher.Unwatch()
+					}
 					done := make(chan error, 1)
 					go func() { done <- op.run(conn, tx, ctx) }()
 
