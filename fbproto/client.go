@@ -359,8 +359,10 @@ func (c *Client) ReceiveMessage() (ServerMessage, error) {
 	return msg, nil
 }
 
-// ReceiveSQLData returns new SQLData and BitSet headers. RowData and the null
-// bits borrow the client's buffers until the next SQL data read.
+// ReceiveSQLData reads a row and the following server message.
+// It returns a new SQLData whose Nulls field points to a new BitSet.
+// RowData and the null bits borrow the client's buffers until the next SQL data read.
+// The returned message may be overwritten by subsequent message reads.
 func (c *Client) ReceiveSQLData(row []FieldDescriptor) (*SQLData, ServerMessage, error) {
 	values, nulls, msg, err := c.receiveRowData(row)
 	if err != nil {
