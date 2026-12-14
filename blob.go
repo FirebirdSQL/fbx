@@ -612,12 +612,17 @@ func (w *blobWriter) Close() error {
 	return w.blob.Close(w.ctx)
 }
 
-func (w *blobWriter) Cancel() error {
+func (w *blobWriter) cancelOnError(cause error) error {
 	if w.closed {
-		return errBlobClosed
+		return cause
 	}
 	w.closed = true
-	return w.blob.Cancel(w.ctx)
+	cancelErr := w.blob.Cancel(w.ctx)
+	// Keep the source error and its retry policy if cancellation interrupts cleanup.
+	if ctxErr := w.ctx.Err(); ctxErr != nil && errors.Is(cancelErr, ctxErr) && !errors.Is(cause, ctxErr) {
+		return errors.Join(cause, ctxErr)
+	}
+	return cause
 }
 
 func blobSeekMode(whence int) (int, error) {

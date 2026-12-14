@@ -82,6 +82,23 @@ func TestInterruptedSQLRequestWrite(t *testing.T) {
 		{"ExecImmediate_start_transaction", fbproto.Op_transaction, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
 			return conn.ExecImmediate(ctx, sql)
 		}},
+		{"CreateBlob", fbproto.Op_create_blob, func(conn *FbConn, tx *FBTransaction, ctx context.Context) error {
+			_, _, err := conn.CreateBlob(ctx, tx, nil)
+			return err
+		}},
+		{"PutSegment", fbproto.Op_put_segment, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
+			return (&remoteBlob{conn: conn}).PutSegment(ctx, []byte("data"))
+		}},
+		{"PutSegments", fbproto.Op_put_segment, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
+			_, err := (&remoteBlob{conn: conn}).PutSegments(ctx, [][]byte{make([]byte, conn.writer.Size())})
+			return err
+		}},
+		{"CloseBlob", fbproto.Op_close_blob, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
+			return (&remoteBlob{conn: conn}).Close(ctx)
+		}},
+		{"CancelBlob", fbproto.Op_cancel_blob, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
+			return (&remoteBlob{conn: conn}).Cancel(ctx)
+		}},
 		// Small requests block in Flush. Filling the buffer forces a write inside WriteMessage.
 		{"GetSlice/flush", fbproto.Op_get_slice, func(conn *FbConn, tx *FBTransaction, ctx context.Context) error {
 			_, err := conn.getArray(ctx, tx, 1, fbproto.Isc_blr_long, 4, 4, nil)

@@ -2649,6 +2649,7 @@ func (rr *ResultReader) receiveDeferredExecute(fetchSent bool) error {
 		if fetchSent && !rr.fbConn.IsClosed() {
 			if drainErr := rr.fbConn.discardFetchAfterFailedExecute(); drainErr != nil {
 				rr.fbConn.asyncClose()
+				drainErr = normalizeTimeoutError(rr.ctx, drainErr)
 				execErr = errors.Join(execErr, fmt.Errorf("drain fetch after failed execute: %w", drainErr))
 			}
 		}
