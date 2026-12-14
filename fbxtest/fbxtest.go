@@ -4,12 +4,38 @@ package fbxtest
 import (
 	"context"
 	"fmt"
+	"os"
 	"reflect"
 	"testing"
 
 	"github.com/firebirdsql/fbx"
+	"github.com/firebirdsql/fbx/fbconn"
 	"github.com/stretchr/testify/require"
 )
+
+// RequireUnixSocketDatabase returns the Unix socket test DSN for a server
+// supporting Unix sockets. If present, FBX_TEST_DATABASE must point to the
+// same server and is used to check its version before trying the socket.
+func RequireUnixSocketDatabase(ctx context.Context, t testing.TB) string {
+	t.Helper()
+	connString := os.Getenv("FBX_TEST_UNIX_SOCKET_DATABASE")
+	if connString == "" {
+		t.Skip("set FBX_TEST_UNIX_SOCKET_DATABASE to test Unix socket connections")
+	}
+
+	probe := os.Getenv("FBX_TEST_DATABASE")
+	if probe == "" {
+		probe = connString
+	}
+	conn, err := fbconn.Connect(ctx, probe)
+	require.NoError(t, err)
+	version := conn.ServerVersion()
+	require.NoError(t, conn.Close(ctx))
+	if version.Major < 6 {
+		t.Skipf("Unix domain sockets require server version 6 or later, found %s", version)
+	}
+	return connString
+}
 
 var AllQueryExecModes = []fbx.QueryExecMode{
 	fbx.QueryExecModeCacheStatement,

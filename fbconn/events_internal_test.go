@@ -3,7 +3,10 @@ package fbconn
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
+	"net"
 	"testing"
 	"time"
 
@@ -18,6 +21,169 @@ type testEventHandler struct {
 
 func (h *testEventHandler) EventOccurred(*EventHandle) {
 	h.calls++
+}
+
+func TestQueueEventClosesConnectionAfterAuxFailure(t *testing.T) {
+	dialErr := errors.New("auxiliary dial failed")
+	for _, tt := range []struct {
+		name        string
+		version     int
+		eventHost   string
+		address     string
+		wantError   string
+		wantNetwork string
+		wantAddress string
+	}{
+		{"dial failure", fbproto.PROTOCOL_VERSION13, "/tmp/main.sock", "/tmp/events.sock", dialErr.Error(), "unix", "/tmp/events.sock"},
+		{"relative socket path", fbproto.PROTOCOL_VERSION13, "/tmp/main.sock", "sockets/events.sock", dialErr.Error(), "unix", "sockets/events.sock"},
+		{"empty socket path", fbproto.PROTOCOL_VERSION13, "/tmp/main.sock", "", "invalid auxiliary event socket path", "", ""},
+		{"invalid TCP port", fbproto.PROTOCOL_VERSION13, "localhost", "\x00\x00\x00\x00", "invalid aux event port", "", ""},
+		{"legacy protocol", fbproto.PROTOCOL_VERSION12, "localhost", "\x00\x00\x00\x01", dialErr.Error(), "tcp", "localhost:1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer func() { _ = client.Close() }()
+			defer func() { _ = server.Close() }()
+			require.NoError(t, server.SetDeadline(time.Now().Add(3*time.Second)))
+
+			conn := newDetachTestConn(client)
+			conn.protocolVersion = tt.version
+			conn.eventHost = tt.eventHost
+			encoding, err := fbproto.NewEncoding("UTF8")
+			require.NoError(t, err)
+			conn.Encoding = encoding
+			var dialNetwork, dialAddress string
+			conn.config.DialFunc = func(_ context.Context, network, address string) (net.Conn, error) {
+				dialNetwork, dialAddress = network, address
+				return nil, dialErr
+			}
+
+			serverDone := make(chan error, 1)
+			go func() {
+				serverDone <- func() error {
+					var request [16]byte
+					if _, err := io.ReadFull(server, request[:]); err != nil {
+						return err
+					}
+					if binary.BigEndian.Uint32(request[:4]) != fbproto.Op_connect_request {
+						return errors.New("expected auxiliary connection request")
+					}
+					if err := writeProbeResponseData(fbproto.NewXDRWriter(server), 0, []byte(tt.address)); err != nil {
+						return err
+					}
+
+					reader := fbproto.NewXDRReader(server)
+					if tt.version >= fbproto.PROTOCOL_VERSION13 {
+						op, err := reader.ReadInt32()
+						if err != nil {
+							return err
+						}
+						if op != fbproto.Op_abort_aux_connection {
+							return errors.New("expected auxiliary connection abort")
+						}
+					}
+					if _, err := reader.ReadInt32(); err != io.EOF {
+						return errors.New("expected the main connection to close without another request")
+					}
+					return nil
+				}()
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			handle, err := newEventHandle("FBX_AUX_FAILURE", &testEventHandler{}, conn.Encoding)
+			require.NoError(t, err)
+			require.ErrorContains(t, conn.QueueEvent(ctx, handle), tt.wantError)
+			require.Equal(t, tt.wantNetwork, dialNetwork)
+			require.Equal(t, tt.wantAddress, dialAddress)
+
+			pingCtx, cancelPing := context.WithTimeout(context.Background(), time.Second)
+			defer cancelPing()
+			require.ErrorContains(t, conn.Ping(pingCtx), "conn closed")
+			require.NoError(t, pingCtx.Err())
+			require.NoError(t, <-serverDone)
+		})
+	}
+
+	t.Run("server error response keeps connection open", func(t *testing.T) {
+		const serverError = "auxiliary connection rejected"
+		client, server := net.Pipe()
+		defer func() { _ = client.Close() }()
+		defer func() { _ = server.Close() }()
+		require.NoError(t, server.SetDeadline(time.Now().Add(3*time.Second)))
+
+		conn := newDetachTestConn(client)
+		conn.protocolVersion = fbproto.PROTOCOL_VERSION13
+		conn.eventHost = "/tmp/main.sock"
+		encoding, err := fbproto.NewEncoding("UTF8")
+		require.NoError(t, err)
+		conn.Encoding = encoding
+		conn.client.Encoding = encoding
+		var dialed bool
+		conn.config.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+			dialed = true
+			return nil, dialErr
+		}
+
+		serverDone := make(chan error, 1)
+		go func() {
+			serverDone <- func() error {
+				var request [16]byte
+				if _, err := io.ReadFull(server, request[:]); err != nil {
+					return err
+				}
+				if binary.BigEndian.Uint32(request[:4]) != fbproto.Op_connect_request {
+					return errors.New("expected auxiliary connection request")
+				}
+
+				writer := fbproto.NewXDRWriter(server)
+				// ErrorResponse is an op_response with an error status vector.
+				for _, word := range []int{fbproto.Op_response, 0, 0, 0, 0,
+					fbproto.Isc_arg_gds, fbproto.Isc_random, fbproto.Isc_arg_string} {
+					if err := writer.WriteInt32(word); err != nil {
+						return err
+					}
+				}
+				if err := writer.WriteString(serverError, encoding); err != nil {
+					return err
+				}
+				if err := writer.WriteInt32(fbproto.Isc_arg_end); err != nil {
+					return err
+				}
+
+				reader := fbproto.NewXDRReader(server)
+				op, err := reader.ReadInt32()
+				if err != nil {
+					return err
+				}
+				if op != fbproto.Op_ping {
+					return errors.New("expected ping immediately after the server error")
+				}
+				if err := writeProbeResponse(writer, 0); err != nil {
+					return err
+				}
+				if _, err := reader.ReadInt32(); err != io.EOF {
+					return errors.New("expected the main connection to close after ping")
+				}
+				return nil
+			}()
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		handle, err := conn.CreateEventHandle("FBX_AUX_REJECTED", &testEventHandler{})
+		require.NoError(t, err)
+		var fbErr *FbError
+		require.ErrorAs(t, conn.QueueEvent(ctx, handle), &fbErr)
+		require.Equal(t, serverError, fbErr.Message)
+		require.False(t, dialed)
+
+		pingCtx, cancelPing := context.WithTimeout(context.Background(), time.Second)
+		defer cancelPing()
+		require.NoError(t, conn.Ping(pingCtx))
+		conn.asyncClose()
+		require.NoError(t, <-serverDone)
+	})
 }
 
 func TestEventHandleToEventBlockAndCount(t *testing.T) {

@@ -39,6 +39,21 @@ func (e *Encoding) DecodeString(src []byte) (string, error) {
 	}
 	return string(decoded), nil
 }
+// EncodeString encodes src in the configured character set.
+func (e *Encoding) EncodeString(src string) (string, error) {
+	if _, ok := e.Encoder.Transformer.(*DummyTranscoder); ok {
+		return src, nil
+	}
+	return e.Encoder.String(src)
+}
+
+// EncodeStringBytes encodes src into a byte slice.
+func (e *Encoding) EncodeStringBytes(src string) ([]byte, error) {
+	if _, ok := e.Encoder.Transformer.(*DummyTranscoder); ok {
+		return []byte(src), nil
+	}
+	return e.Encoder.Bytes([]byte(src))
+}
 
 type DummyTranscoder struct {
 }

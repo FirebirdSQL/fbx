@@ -29,6 +29,7 @@ func TestConnect(t *testing.T) {
 		env  string
 	}{
 		{"TCP", "FBX_TEST_DATABASE"},
+		{"Unix", "FBX_TEST_UNIX_SOCKET_DATABASE"},
 	}
 
 	for _, tt := range tests {
@@ -44,8 +45,18 @@ func TestConnect(t *testing.T) {
 
 			conn, err := fbconn.Connect(ctx, connString)
 			require.NoError(t, err)
+			defer closeConn(t, conn)
 
-			closeConn(t, conn)
+			if tt.name == "Unix" {
+				if conn.ServerVersion().Major < 6 {
+					t.Skip("Unix domain sockets require Firebird 6 or later")
+				}
+				result := conn.Exec(ctx, "select rdb$get_context('SYSTEM', 'NETWORK_PROTOCOL') from rdb$database").Read()
+				require.NoError(t, result.Err)
+				require.Len(t, result.Rows, 1)
+				require.Len(t, result.Rows[0], 1)
+				require.Equal(t, "UNIX", string(result.Rows[0][0]))
+			}
 		})
 	}
 }
@@ -2298,6 +2309,103 @@ end
 	res = fbConn.Exec(ctx, `execute procedure `+t.Name()+` 1, 2`).Read()
 	require.NoError(t, res.Err)
 	assert.Equal(t, 0, len(res.Rows))
+}
+
+func TestFetchSavedResultSurvivesLaterQueries(t *testing.T) {
+	for _, batchSize := range []int{1, 3, 16} {
+		t.Run(fmt.Sprintf("batch=%d", batchSize), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			config, err := fbconn.ParseConfig(os.Getenv("FBX_TEST_DATABASE"))
+			require.NoError(t, err)
+			config.FetchBatchSize = batchSize
+			conn, err := fbconn.ConnectConfig(ctx, config)
+			require.NoError(t, err)
+			defer closeConn(t, conn)
+
+			query := `select n as row_id,
+				cast(case mod(n, 3) when 0 then null when 1 then '' else cast(n as varchar(8)) end as varchar(8)) as val
+				from (` + generateSeriesQuery(1, 8, "n") + `) order by n`
+			result := conn.Exec(ctx, query).Read()
+			require.NoError(t, result.Err)
+			require.EqualValues(t, 8, result.QueryStatus.RowsAffected())
+			require.Len(t, result.FieldDescriptions, 2)
+			require.Equal(t, "ROW_ID", result.FieldDescriptions[0].Name)
+			require.Equal(t, "VAL", result.FieldDescriptions[1].Name)
+			want := [][][]byte{
+				{{0, 0, 0, 1}, {}},
+				{{0, 0, 0, 2}, []byte("2")},
+				{{0, 0, 0, 3}, nil},
+				{{0, 0, 0, 4}, {}},
+				{{0, 0, 0, 5}, []byte("5")},
+				{{0, 0, 0, 6}, nil},
+				{{0, 0, 0, 7}, {}},
+				{{0, 0, 0, 8}, []byte("8")},
+			}
+			require.Equal(t, want, result.Rows)
+
+			// Change the row width and then abandon a partially consumed result.
+			wide := conn.Exec(ctx, "select 1, 2, 3, 4, 5, 6, 7, 8, 9 from rdb$database").Read()
+			require.NoError(t, wide.Err)
+			require.Len(t, wide.Rows, 1)
+			require.Len(t, wide.Rows[0], 9)
+			rr := conn.Exec(ctx, query)
+			require.True(t, rr.NextRow())
+			require.Equal(t, want[0], rr.Values())
+			status, err := rr.Close()
+			require.NoError(t, err)
+			require.EqualValues(t, min(batchSize, len(want)), status.RowsAffected())
+			statusAgain, err := rr.Close()
+			require.NoError(t, err)
+			require.Equal(t, status, statusAgain)
+			require.False(t, rr.NextRow())
+
+			ensureConnValid(t, conn)
+			require.Equal(t, want, result.Rows)
+			require.Len(t, result.FieldDescriptions, 2)
+			require.Equal(t, "ROW_ID", result.FieldDescriptions[0].Name)
+			require.Equal(t, "VAL", result.FieldDescriptions[1].Name)
+		})
+	}
+}
+
+func BenchmarkFetchLive(b *testing.B) {
+	dsn := os.Getenv("FBX_TEST_DATABASE")
+	if dsn == "" {
+		b.Skip("FBX_TEST_DATABASE is not set")
+	}
+	for _, tc := range []struct {
+		rows, batch int
+	}{
+		{1, 1},
+		{100, 16},
+		{1000, 400},
+	} {
+		b.Run(fmt.Sprintf("rows=%d/batch=%d", tc.rows, tc.batch), func(b *testing.B) {
+			ctx := b.Context()
+			config, err := fbconn.ParseConfig(dsn)
+			require.NoError(b, err)
+			config.FetchBatchSize = tc.batch
+			conn, err := fbconn.ConnectConfig(ctx, config)
+			require.NoError(b, err)
+			defer closeConn(b, conn)
+			query := `select n, cast(n as varchar(16)), n+1, cast(n+1 as varchar(16)), n+2,
+				cast(n+2 as varchar(16)), n+3, cast(n+3 as varchar(16)), n+4, cast(n+4 as varchar(16))
+				from (` + generateSeriesQuery(1, tc.rows, "n") + `)`
+			b.ReportAllocs()
+			for b.Loop() {
+				rr := conn.Exec(ctx, query)
+				n := 0
+				for rr.NextRow() {
+					n++
+				}
+				_, err := rr.Close()
+				if err != nil || n != tc.rows {
+					b.Fatalf("fetch returned %d rows, error: %v", n, err)
+				}
+			}
+		})
+	}
 }
 
 func TestConnExecImmediate(t *testing.T) {

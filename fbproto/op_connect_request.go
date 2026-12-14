@@ -5,6 +5,13 @@ package fbproto
 // OpConnectRequest requests auxiliary connection information (eg event channel port).
 type OpConnectRequest struct{}
 
+// OpAbortAuxConnection cancels an outstanding auxiliary connection request.
+type OpAbortAuxConnection struct{}
+
+func (op *OpAbortAuxConnection) Write(x *XDRWriter) error {
+	return x.WriteInt32(Op_abort_aux_connection)
+}
+
 func (op *OpConnectRequest) Write(x *XDRWriter) error {
 	var err error
 
