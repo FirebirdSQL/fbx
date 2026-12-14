@@ -351,9 +351,6 @@ func (n Numeric) numberTextBytes() []byte {
 		pointIndex := len(buf) - int(scale)
 		return slices.Insert(buf, pointIndex, '.')
 	}
-	if digitCount == scale {
-		return slices.Insert(buf, signLen, '0', '.')
-	}
 
 	digitsWithoutSign := buf[signLen:]
 	buf = buf[:signLen+2+int(scale)]
