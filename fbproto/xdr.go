@@ -269,10 +269,9 @@ func (x *XDRWriter) WriteCustomPadding(length int, paddingByte byte) error {
 }
 
 func (x *XDRWriter) WriteString(s string, encoding *Encoding) error {
-
-	if res, err := encoding.Encoder.String(s); err != nil {
+	res, err := encoding.EncodeString(s)
+	if err != nil {
 		return err
-	} else {
-		return x.WriteBuffer([]byte(res))
 	}
+	return x.WriteBuffer([]byte(res))
 }
