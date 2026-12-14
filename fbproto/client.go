@@ -1,6 +1,7 @@
 package fbproto
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ type Client struct {
 	Encoding          *Encoding
 	reader            io.Reader
 	writer            io.Writer
+	msgBuf            *bufio.Writer
 	plugin            string
 	codec             StreamCodec
 	compression       *compressionStream
@@ -52,8 +54,9 @@ func NewClient(r io.Reader, w io.Writer, encoding *Encoding) *Client {
 	c := Client{}
 	c.reader = r
 	c.writer = w
+	c.msgBuf = bufio.NewWriterSize(&c, 4096)
 	c.xdrReader = NewXDRReader(&c)
-	c.xdrWriter = NewXDRWriter(&c)
+	c.xdrWriter = NewXDRWriter(c.msgBuf)
 	c.compression = newCompressionStream(c.readTransport, c.writeTransport, c.flushTransport)
 	c.Encoding = encoding
 	c.reusable.condAccept.Encoding = encoding
@@ -191,7 +194,22 @@ func (c *Client) readTransport(buf []byte) (n int, err error) {
 }
 
 func (c *Client) Write(buf []byte) (n int, err error) {
-	return c.compression.write(buf)
+	for len(buf) > 0 {
+		chunkLen := len(buf)
+		if chunkLen > 4096 {
+			chunkLen = 4096
+		}
+		written, err := c.compression.write(buf[:chunkLen])
+		n += written
+		if err != nil {
+			return n, err
+		}
+		if written != chunkLen {
+			return n, io.ErrShortWrite
+		}
+		buf = buf[chunkLen:]
+	}
+	return n, nil
 }
 
 func (c *Client) flushTransport() error {
@@ -235,6 +253,11 @@ func (c *Client) writeTransport(buf []byte) (n int, err error) {
 func (c *Client) WriteMessage(msg ClientMessage) error {
 	err := msg.Write(c.xdrWriter)
 	if err != nil {
+		c.msgBuf.Reset(c)
+		return err
+	}
+	if err := c.msgBuf.Flush(); err != nil {
+		c.msgBuf.Reset(c)
 		return err
 	}
 

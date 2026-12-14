@@ -11,6 +11,157 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type benchmarkStreamCodec struct {
+	encryptCalls int
+}
+
+func (c *benchmarkStreamCodec) Encrypt(dst, src []byte) {
+	c.encryptCalls++
+	for i := range src {
+		dst[i] = src[i] ^ 0xA5
+	}
+}
+
+func (*benchmarkStreamCodec) Decrypt(dst, src []byte) {
+	for i := range src {
+		dst[i] = src[i] ^ 0xA5
+	}
+}
+
+func BenchmarkClientWriteMessage(b *testing.B) {
+	enc, err := NewEncoding("UTF8")
+	if err != nil {
+		b.Fatal(err)
+	}
+	client := NewClient(bytes.NewReader(nil), io.Discard, enc)
+	codec := &benchmarkStreamCodec{}
+	client.SetCodec("benchmark", codec)
+	msg := &OpExecute{
+		Kind:              Op_execute,
+		StatementHandle:   1,
+		TransactionHandle: 2,
+		SQLDataBlr:        []byte{1, 2, 3, 4, 5, 6, 7, 8},
+		ProtocolFeatures: ProtocolFeatures{
+			OpExecuteHaveTimeout:        true,
+			OpExecuteHaveCursorFlags:    true,
+			OpExecuteHaveBlobInlineSize: true,
+		},
+		Timeout:        30,
+		CursorFlags:    3,
+		InlineBlobSize: 64,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := client.WriteMessage(msg); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(codec.encryptCalls)/float64(b.N), "encrypts/op")
+}
+
+type recordingStreamCodec struct {
+	calls    int
+	chunkLen []int
+}
+
+func (c *recordingStreamCodec) Encrypt(dst, src []byte) {
+	c.calls++
+	c.chunkLen = append(c.chunkLen, len(src))
+	for i := range src {
+		dst[i] = src[i] ^ 0xA5
+	}
+}
+
+func (*recordingStreamCodec) Decrypt(dst, src []byte) {
+	for i := range src {
+		dst[i] = src[i] ^ 0xA5
+	}
+}
+
+func TestClientWriteMessageBuffersFieldsBeforeEncryption(t *testing.T) {
+	enc, err := NewEncoding("UTF8")
+	require.NoError(t, err)
+	var output bytes.Buffer
+	client := NewClient(bytes.NewReader(nil), &output, enc)
+	codec := &recordingStreamCodec{}
+	client.SetCodec("test", codec)
+	msg := &OpExecute{
+		Kind:              Op_execute,
+		StatementHandle:   1,
+		TransactionHandle: 2,
+		SQLDataBlr:        []byte{1, 2, 3, 4, 5, 6, 7, 8},
+		ProtocolFeatures: ProtocolFeatures{
+			OpExecuteHaveTimeout:        true,
+			OpExecuteHaveCursorFlags:    true,
+			OpExecuteHaveBlobInlineSize: true,
+		},
+		Timeout:        30,
+		CursorFlags:    3,
+		InlineBlobSize: 64,
+	}
+	var plain bytes.Buffer
+	require.NoError(t, msg.Write(NewXDRWriter(&plain)))
+
+	require.NoError(t, client.WriteMessage(msg))
+	require.Equal(t, 1, codec.calls)
+	require.Equal(t, encryptBytes(plain.Bytes()), output.Bytes())
+}
+
+func TestClientWriteMessageBoundsEncryptionChunks(t *testing.T) {
+	enc, err := NewEncoding("UTF8")
+	require.NoError(t, err)
+	var output bytes.Buffer
+	client := NewClient(bytes.NewReader(nil), &output, enc)
+	codec := &recordingStreamCodec{}
+	client.SetCodec("test", codec)
+	msg := &OpPutSlice{
+		TransactionHandle: 1,
+		ArrayHandle:       2,
+		SliceLength:       10_000,
+		SliceDescriptor:   []byte{1, 2, 3, 4},
+		Slice:             bytes.Repeat([]byte{0x5A}, 10_000),
+	}
+	var plain bytes.Buffer
+	require.NoError(t, msg.Write(NewXDRWriter(&plain)))
+
+	require.NoError(t, client.WriteMessage(msg))
+	require.Greater(t, codec.calls, 1)
+	for _, chunkLen := range codec.chunkLen {
+		require.LessOrEqual(t, chunkLen, 4096)
+	}
+	require.Equal(t, encryptBytes(plain.Bytes()), output.Bytes())
+}
+
+type failingClientMessage struct{}
+
+func (failingClientMessage) Write(x *XDRWriter) error {
+	if err := x.WriteInt32(0x12345678); err != nil {
+		return err
+	}
+	return io.ErrUnexpectedEOF
+}
+
+func TestClientWriteMessageDiscardsBufferedBytesAfterMessageError(t *testing.T) {
+	var output bytes.Buffer
+	client := NewClient(bytes.NewReader(nil), &output, nil)
+	require.ErrorIs(t, client.WriteMessage(failingClientMessage{}), io.ErrUnexpectedEOF)
+	require.NoError(t, client.WriteMessage(&OpPing{}))
+
+	var want bytes.Buffer
+	require.NoError(t, (&OpPing{}).Write(NewXDRWriter(&want)))
+	require.Equal(t, want.Bytes(), output.Bytes())
+}
+
+func encryptBytes(plain []byte) []byte {
+	encrypted := make([]byte, len(plain))
+	for i, b := range plain {
+		encrypted[i] = b ^ 0xA5
+	}
+	return encrypted
+}
+
 func TestXDRReaderSkipBytes(t *testing.T) {
 	for _, size := range []int{1, 3, 4096, 8195} {
 		buf := bytes.NewBuffer(append(make([]byte, size), 42))
