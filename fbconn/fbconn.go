@@ -2128,6 +2128,25 @@ func (fbConn *FbConn) Disconnect(ctx context.Context) error {
 	return nil
 }
 
+// queryArrayCatalog runs a metadata query under the enclosing Prepare's lock and watcher.
+func (fbConn *FbConn) queryArrayCatalog(ctx context.Context, tx *FBTransaction, sql string) ([][][]byte, error) {
+	st, err := fbConn.internalPrepareTx(ctx, tx, sql, statementScopeTransaction)
+	if err != nil {
+		return nil, err
+	}
+	defer delete(fbConn.activeStatements, st)
+
+	rr := &ResultReader{fbConn: fbConn, ctx: ctx, boundTransaction: tx}
+	result := st.internalExecTx(ctx, tx, rr, nil).readWithoutCommit()
+	if result.Err != nil && fbConn.IsClosed() {
+		return nil, result.Err
+	}
+	if err := fbConn.freeStatementHandleLocked(ctx, st.Description.StatementHandle); err != nil {
+		return nil, operationerror.Join(result.Err, fmt.Errorf("free array metadata statement: %w", err))
+	}
+	return result.Rows, result.Err
+}
+
 func (fbConn *FbConn) getArrayMetadata(ctx context.Context, tx *FBTransaction, serverVersion int, tableNames, fieldNames []string) ([]map[string][]byte, []dimensionsMapKey, error) {
 	if len(tableNames) == 0 || len(fieldNames) == 0 {
 		return nil, nil, nil
@@ -2191,33 +2210,14 @@ func (fbConn *FbConn) getArrayMetadata(ctx context.Context, tx *FBTransaction, s
 		)
 	}
 
-	st, err := fbConn.internalPrepareTx(ctx, tx, queryString, statementScopeTransaction)
-
+	rows, err := fbConn.queryArrayCatalog(ctx, tx, queryString)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	defer func() {
-		cleanupCtx, cancel := cleanupContext(ctx)
-		_ = st.deallocateLocked(cleanupCtx)
-		cancel()
-	}()
-
-	rr := &ResultReader{
-		fbConn:           fbConn,
-		ctx:              ctx,
-		boundTransaction: tx,
-	}
-
-	result := st.internalExecTx(ctx, tx, rr, nil).readWithoutCommit()
-
-	if result.Err != nil {
-		return nil, nil, result.Err
-	}
-
 	metadataList := make([]map[string][]byte, 0)
 	sources := []dimensionsMapKey{}
-	for _, row := range result.Rows {
+	for _, row := range rows {
 
 		metadata := make(map[string][]byte)
 
@@ -2287,32 +2287,13 @@ func (fbConn *FbConn) getArrayDimensions(ctx context.Context, tx *FBTransaction,
 		)
 	}
 
-	st, err := fbConn.internalPrepareTx(ctx, tx, queryString, statementScopeTransaction)
-
+	rows, err := fbConn.queryArrayCatalog(ctx, tx, queryString)
 	if err != nil {
 		return nil, err
 	}
 
-	defer func() {
-		cleanupCtx, cancel := cleanupContext(ctx)
-		_ = st.deallocateLocked(cleanupCtx)
-		cancel()
-	}()
-
-	rr := &ResultReader{
-		fbConn:           fbConn,
-		ctx:              ctx,
-		boundTransaction: tx,
-	}
-
-	result := st.internalExecTx(ctx, tx, rr, nil).readWithoutCommit()
-
-	if result.Err != nil {
-		return nil, result.Err
-	}
-
 	dimensions := map[dimensionsMapKey][][]int{}
-	for _, row := range result.Rows {
+	for _, row := range rows {
 		key := dimensionsMapKey{source: strings.TrimSpace(string(row[2]))} // row[2] - field name
 		if serverVersion >= 6 {
 			key.schema = strings.TrimSpace(string(row[3])) // row[3] - schema name
@@ -2867,14 +2848,8 @@ func (rr *ResultReader) SetCallerErr(err error) {
 	}
 }
 
-// cleanupGracePeriod bounds individual network cleanup operations such as op_free_statement.
+// cleanupGracePeriod bounds a background disconnect or a deferred Execute with a custom watcher.
 const cleanupGracePeriod = 5 * time.Second
-
-// cleanupContext detaches from parent cancellation but preserves Values, with a
-// bounded timeout for the network call.
-func cleanupContext(parent context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(parent), cleanupGracePeriod)
-}
 
 // commitInternalTx resolves the implicit transaction before it can be reused.
 func (fbConn *FbConn) commitInternalTx(ctx context.Context, tx *FBTransaction) error {

@@ -3,8 +3,10 @@ package fbx
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -257,6 +259,96 @@ func connectWithPartialStatementWrite(t *testing.T, config *ConnConfig) (*Conn, 
 		return wire, nil
 	}
 	return mustConnect(t, cfg), wire
+}
+
+func TestPrepareArrayHelperCleanupFailure(t *testing.T) {
+	dsn := os.Getenv("FBX_TEST_DATABASE")
+	if dsn == "" {
+		t.Skip("FBX_TEST_DATABASE is not configured")
+	}
+	config := mustParseConfig(t, dsn)
+	for _, tc := range []struct {
+		name        string
+		freeNumber  int
+		socketError bool
+	}{
+		{name: "cancel while freeing element metadata", freeNumber: 1},
+		{name: "cancel while freeing dimensions", freeNumber: 2},
+		{name: "broken transport while freeing dimensions", freeNumber: 2, socketError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			conn, wire := connectWithPartialStatementWrite(t, config)
+			defer func() { _ = conn.Close(t.Context()) }()
+
+			var frees int
+			client := conn.FbConn().Client()
+			client.Trace(cleanupTraceFunc(func(p []byte) {
+				if string(p) == "C\tFreeStatement\n" {
+					frees++
+					wire.holdNext = frees == tc.freeNumber
+				}
+			}), fbproto.TracerOptions{SuppressTimestamps: true})
+			defer client.Untrace()
+			var guard *time.Timer
+			wire.onPartial = func() {
+				if tc.socketError {
+					_ = wire.pipe.Close()
+					return
+				}
+				cancel()
+				guard = time.AfterFunc(4*time.Second, func() { _ = wire.pipe.Close() })
+			}
+
+			stmt, err := conn.FbConn().Prepare(ctx, "select language_req from job")
+			if tc.socketError {
+				require.ErrorIs(t, err, io.ErrClosedPipe)
+			} else {
+				require.NotNil(t, guard)
+				require.True(t, guard.Stop(), "Prepare kept waiting for FreeStatement after cancellation")
+				require.ErrorIs(t, err, context.Canceled)
+			}
+			require.Nil(t, stmt)
+			require.True(t, conn.IsClosed())
+			require.Equal(t, tc.freeNumber, frees)
+		})
+	}
+}
+
+func TestPrepareArrayCanceledBeforeFreeingMetadata(t *testing.T) {
+	dsn := os.Getenv("FBX_TEST_DATABASE")
+	if dsn == "" {
+		t.Skip("FBX_TEST_DATABASE is not configured")
+	}
+	conn := mustConnect(t, mustParseConfig(t, dsn))
+	defer func() { _ = conn.Close(t.Context()) }()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var awaitingInfo, canceled, freeSent bool
+	client := conn.FbConn().Client()
+	client.Trace(cleanupTraceFunc(func(p []byte) {
+		line := string(p)
+		switch {
+		case strings.HasPrefix(line, "C\tInfoSQL ") && strings.Contains(line, "maxBuf=64 lenItems=1"):
+			awaitingInfo = true
+		case awaitingInfo && strings.HasPrefix(line, "S\tResponse failure=false"):
+			awaitingInfo = false
+			canceled = true
+			cancel()
+		case line == "C\tFreeStatement\n":
+			freeSent = true
+		}
+	}), fbproto.TracerOptions{SuppressTimestamps: true})
+	defer client.Untrace()
+
+	stmt, err := conn.FbConn().Prepare(ctx, "select language_req from job")
+	require.True(t, canceled)
+	require.False(t, freeSent)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, stmt)
+	require.True(t, conn.IsClosed())
 }
 
 func TestExecCanceledWhileFreeingTemporaryStatement(t *testing.T) {
