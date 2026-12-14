@@ -35,6 +35,16 @@ func defaultSettings() map[string]string {
 		settings["system_host"] = hostname
 	}
 
+	processname, err := os.Executable()
+	if err == nil {
+		if len(processname) > 255 {
+			processname = processname[:255]
+		}
+	} else {
+		processname = "fbx"
+	}
+	settings["application_name"] = processname
+
 	if bi, ok := debug.ReadBuildInfo(); ok {
 		settings["client_version"] = bi.Main.Version
 	}

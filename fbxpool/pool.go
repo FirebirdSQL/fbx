@@ -374,8 +374,8 @@ func ParseConfig(connString string) (*Config, error) {
 		createdByParseConfig: true,
 	}
 
-	if s, ok := config.ConnConfig.RuntimeParams["pool_max_conns"]; ok {
-		delete(connConfig.RuntimeParams, "pool_max_conns")
+	if s, ok := config.ConnConfig.AdditionalParams["pool_max_conns"]; ok {
+		delete(connConfig.AdditionalParams, "pool_max_conns")
 		n, err := strconv.ParseInt(s, 10, 32)
 		if err != nil {
 			return nil, fbconn.NewParseConfigError(connString, "cannot parse pool_max_conns", err)
@@ -391,8 +391,8 @@ func ParseConfig(connString string) (*Config, error) {
 		}
 	}
 
-	if s, ok := config.ConnConfig.RuntimeParams["pool_min_conns"]; ok {
-		delete(connConfig.RuntimeParams, "pool_min_conns")
+	if s, ok := config.ConnConfig.AdditionalParams["pool_min_conns"]; ok {
+		delete(connConfig.AdditionalParams, "pool_min_conns")
 		n, err := strconv.ParseInt(s, 10, 32)
 		if err != nil {
 			return nil, fbconn.NewParseConfigError(connString, "cannot parse pool_min_conns", err)
@@ -402,8 +402,8 @@ func ParseConfig(connString string) (*Config, error) {
 		config.MinConns = defaultMinConns
 	}
 
-	if s, ok := config.ConnConfig.RuntimeParams["pool_min_idle_conns"]; ok {
-		delete(connConfig.RuntimeParams, "pool_min_idle_conns")
+	if s, ok := config.ConnConfig.AdditionalParams["pool_min_idle_conns"]; ok {
+		delete(connConfig.AdditionalParams, "pool_min_idle_conns")
 		n, err := strconv.ParseInt(s, 10, 32)
 		if err != nil {
 			return nil, fbconn.NewParseConfigError(connString, "cannot parse pool_min_idle_conns", err)
@@ -413,8 +413,8 @@ func ParseConfig(connString string) (*Config, error) {
 		config.MinIdleConns = defaultMinIdleConns
 	}
 
-	if s, ok := config.ConnConfig.RuntimeParams["pool_max_conn_lifetime"]; ok {
-		delete(connConfig.RuntimeParams, "pool_max_conn_lifetime")
+	if s, ok := config.ConnConfig.AdditionalParams["pool_max_conn_lifetime"]; ok {
+		delete(connConfig.AdditionalParams, "pool_max_conn_lifetime")
 		d, err := time.ParseDuration(s)
 		if err != nil {
 			return nil, fbconn.NewParseConfigError(connString, "cannot parse pool_max_conn_lifetime", err)
@@ -424,8 +424,8 @@ func ParseConfig(connString string) (*Config, error) {
 		config.MaxConnLifetime = defaultMaxConnLifetime
 	}
 
-	if s, ok := config.ConnConfig.RuntimeParams["pool_max_conn_idle_time"]; ok {
-		delete(connConfig.RuntimeParams, "pool_max_conn_idle_time")
+	if s, ok := config.ConnConfig.AdditionalParams["pool_max_conn_idle_time"]; ok {
+		delete(connConfig.AdditionalParams, "pool_max_conn_idle_time")
 		d, err := time.ParseDuration(s)
 		if err != nil {
 			return nil, fbconn.NewParseConfigError(connString, "cannot parse pool_max_conn_idle_time", err)
@@ -435,8 +435,8 @@ func ParseConfig(connString string) (*Config, error) {
 		config.MaxConnIdleTime = defaultMaxConnIdleTime
 	}
 
-	if s, ok := config.ConnConfig.RuntimeParams["pool_health_check_period"]; ok {
-		delete(connConfig.RuntimeParams, "pool_health_check_period")
+	if s, ok := config.ConnConfig.AdditionalParams["pool_health_check_period"]; ok {
+		delete(connConfig.AdditionalParams, "pool_health_check_period")
 		d, err := time.ParseDuration(s)
 		if err != nil {
 			return nil, fbconn.NewParseConfigError(connString, "cannot parse pool_health_check_period", err)
@@ -446,8 +446,8 @@ func ParseConfig(connString string) (*Config, error) {
 		config.HealthCheckPeriod = defaultHealthCheckPeriod
 	}
 
-	if s, ok := config.ConnConfig.RuntimeParams["pool_max_conn_lifetime_jitter"]; ok {
-		delete(connConfig.RuntimeParams, "pool_max_conn_lifetime_jitter")
+	if s, ok := config.ConnConfig.AdditionalParams["pool_max_conn_lifetime_jitter"]; ok {
+		delete(connConfig.AdditionalParams, "pool_max_conn_lifetime_jitter")
 		d, err := time.ParseDuration(s)
 		if err != nil {
 			return nil, fbconn.NewParseConfigError(connString, "cannot parse pool_max_conn_lifetime_jitter", err)
@@ -455,8 +455,8 @@ func ParseConfig(connString string) (*Config, error) {
 		config.MaxConnLifetimeJitter = d
 	}
 
-	if s, ok := config.ConnConfig.RuntimeParams["pool_ping_timeout"]; ok {
-		delete(connConfig.RuntimeParams, "pool_ping_timeout")
+	if s, ok := config.ConnConfig.AdditionalParams["pool_ping_timeout"]; ok {
+		delete(connConfig.AdditionalParams, "pool_ping_timeout")
 		d, err := time.ParseDuration(s)
 		if err != nil {
 			return nil, fbconn.NewParseConfigError(connString, "cannot parse pool_ping_timeout", err)

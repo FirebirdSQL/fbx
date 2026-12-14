@@ -384,7 +384,7 @@ func requireDatabaseConnectionSettingsCleared(t *testing.T, config *fbconn.Confi
 	require.Zero(t, config.MaxBlobCacheSize)
 	require.Zero(t, config.FetchBatchSize)
 	require.Nil(t, config.DPB)
-	require.Empty(t, config.RuntimeParams)
+	require.Empty(t, config.AdditionalParams)
 	require.Nil(t, config.ValidateConnect)
 	require.Nil(t, config.AfterConnect)
 }
