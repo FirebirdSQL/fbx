@@ -330,7 +330,7 @@ func (n Numeric) numberTextBytes() []byte {
 	signLen := max(-sign, 0)
 	maxDigitCount := (n.Int.BitLen() + 2) / 3
 	if exponent >= 0 {
-		buf := convertBigIntToTextBytes(n.Int, signLen+maxDigitCount+int(exponent))
+		buf := bigIntTextBytes(n.Int, signLen+maxDigitCount+int(exponent))
 		for range exponent {
 			buf = append(buf, '0')
 		}
@@ -339,7 +339,7 @@ func (n Numeric) numberTextBytes() []byte {
 
 	scale := -exponent
 	capacity := signLen + max(maxDigitCount+1, int(scale+2))
-	buf := convertBigIntToTextBytes(n.Int, capacity)
+	buf := bigIntTextBytes(n.Int, capacity)
 
 	digitCount := int64(len(buf) - signLen)
 	if digitCount > scale {
@@ -359,7 +359,7 @@ func (n Numeric) numberTextBytes() []byte {
 	return buf
 }
 
-func convertBigIntToTextBytes(n *big.Int, capacity int) []byte {
+func bigIntTextBytes(n *big.Int, capacity int) []byte {
 	buf := make([]byte, 0, capacity)
 
 	if n.IsInt64() {
