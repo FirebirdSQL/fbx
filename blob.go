@@ -9,6 +9,7 @@ import (
 
 	"github.com/firebirdsql/fbx/fbconn"
 	"github.com/firebirdsql/fbx/fbproto"
+	"github.com/firebirdsql/fbx/internal/operationerror"
 )
 
 var (
@@ -617,12 +618,7 @@ func (w *blobWriter) cancelOnError(cause error) error {
 		return cause
 	}
 	w.closed = true
-	cancelErr := w.blob.Cancel(w.ctx)
-	// Keep the source error and its retry policy if cancellation interrupts cleanup.
-	if ctxErr := w.ctx.Err(); ctxErr != nil && errors.Is(cancelErr, ctxErr) && !errors.Is(cause, ctxErr) {
-		return errors.Join(cause, ctxErr)
-	}
-	return cause
+	return operationerror.Join(cause, w.blob.Cancel(w.ctx))
 }
 
 func blobSeekMode(whence int) (int, error) {

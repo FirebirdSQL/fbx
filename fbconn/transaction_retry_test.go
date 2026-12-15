@@ -451,6 +451,53 @@ func TestResultReaderCancelDuringRollbackAfterStatementError(t *testing.T) {
 	}
 }
 
+type cancelBeforeRollback struct {
+	DeadlineContextWatcherHandler
+	cancel context.CancelFunc
+}
+
+func (h *cancelBeforeRollback) HandleBeforeRequest() error {
+	h.cancel()
+	return nil
+}
+
+func TestBlobErrorWithCanceledRollbackIsNotRetryable(t *testing.T) {
+	for _, method := range []string{"OpenBlob", "CreateBlob"} {
+		t.Run(method, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var responses bytes.Buffer
+			require.NoError(t, retryTestResponse(fbproto.NewXDRWriter(&responses), fbproto.Isc_deadlock))
+			transport := &prepareCleanupTestConn{}
+			conn := newDetachTestConn(transport)
+			conn.client = fbproto.NewClient(&responses, conn.writer, nil)
+			conn.internalTransaction = &FBTransaction{Connection: conn, Handle: 42}
+			conn.config.Autocommit = true
+			var blobBytes int
+			conn.config.OnFbError = func(c *FbConn, _ *FbError) bool {
+				blobBytes = transport.written.Len()
+				c.contextHandler = &cancelBeforeRollback{cancel: cancel}
+				return true
+			}
+
+			var err error
+			if method == "OpenBlob" {
+				_, err = conn.OpenBlob(ctx, nil, 1, nil, false)
+			} else {
+				_, _, err = conn.CreateBlob(ctx, nil, nil)
+			}
+			var fbErr *FbError
+			require.ErrorAs(t, err, &fbErr)
+			require.Contains(t, fbErr.GdsCodes, fbproto.Isc_deadlock)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, blobBytes, transport.written.Len(), "rollback was not sent")
+			require.True(t, conn.IsClosed())
+			waitCleanupDone(t, conn)
+			require.False(t, SafeToRetry(err))
+		})
+	}
+}
+
 func TestTransactionEndRejectsUnexpectedReply(t *testing.T) {
 	for _, end := range []struct {
 		name   string

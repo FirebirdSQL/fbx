@@ -694,6 +694,19 @@ func TestExecEncodeErrorInBlobReaderOnWarmCache(t *testing.T) {
 	require.False(t, conn.FbConn().ActiveTx())
 	require.NoError(t, conn.QueryRow(ctx, sql, []byte{1, 2}).Scan(&size))
 	require.EqualValues(t, 2, size)
+
+	client := conn.FbConn().Client()
+	client.Trace(cleanupTraceFunc(func(p []byte) {
+		if strings.HasPrefix(string(p), "C\tCancelBlob") {
+			require.NoError(t, conn.FbConn().Conn().SetWriteDeadline(time.Now()))
+		}
+	}), fbproto.TracerOptions{SuppressTimestamps: true})
+	defer client.Untrace()
+	_, err = conn.Exec(ctx, sql, iotest.ErrReader(readErr))
+	require.ErrorIs(t, err, readErr)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.True(t, fbconn.Timeout(err))
+	require.False(t, fbconn.SafeToRetry(err))
 }
 
 func TestExecEncodeErrorPreservesUserTransaction(t *testing.T) {

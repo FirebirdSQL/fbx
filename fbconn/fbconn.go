@@ -1946,22 +1946,24 @@ func (fbConn *FbConn) ExecImmediateTx(ctx context.Context, tx *FBTransaction, sq
 			Query:             sql,
 		})
 	}); err != nil {
+		err = normalizeTimeoutError(ctx, err)
 		if watched {
 			fbConn.contextWatcher.Unwatch()
 		}
 		fbConn.unlock()
 		fbConn.asyncClose()
-		return operationerror.WithRetry(normalizeTimeoutError(ctx, err), false)
+		return operationerror.WithRetry(err, false)
 	}
 
 	msg, err := fbConn.receiveMessage()
 	if err != nil {
+		readErr := normalizeTimeoutError(ctx, err)
 		if watched {
 			fbConn.contextWatcher.Unwatch()
 		}
 		fbConn.unlock()
 		fbConn.asyncCloseAfterRead(ctx, err)
-		return operationerror.WithRetry(normalizeTimeoutError(ctx, err), false)
+		return operationerror.WithRetry(readErr, false)
 	}
 
 	switch m := msg.(type) {

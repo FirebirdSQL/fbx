@@ -9,6 +9,7 @@ import (
 
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/firebirdsql/fbx/fbproto/vax"
+	"github.com/firebirdsql/fbx/internal/operationerror"
 )
 
 const blobSegmentSizeMax = 65535
@@ -63,7 +64,7 @@ func (fbConn *FbConn) OpenBlob(ctx context.Context, tx *FBTransaction, blobId in
 	if err != nil {
 		if !locked {
 			if rbErr := fbConn.rollbackInternalTxIfAutocommitOnError(ctx, tx, err); rbErr != nil {
-				err = errors.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
+				err = operationerror.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
 			}
 		}
 		return nil, err
@@ -89,7 +90,7 @@ func (fbConn *FbConn) CreateBlob(ctx context.Context, tx *FBTransaction, bpb []b
 	}, false)
 	if err != nil {
 		if rbErr := fbConn.rollbackInternalTxIfAutocommitOnError(ctx, tx, err); rbErr != nil {
-			err = errors.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
+			err = operationerror.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
 		}
 		return nil, 0, err
 	}
