@@ -56,7 +56,7 @@ func NewClient(r io.Reader, w io.Writer, encoding *Encoding) *Client {
 	c := Client{}
 	c.reader = r
 	c.writer = w
-	c.msgBuf = bufio.NewWriterSize(&c, 4096)
+	c.msgBuf = bufio.NewWriterSize(&c, messageBufferSize)
 	c.xdrReader = NewXDRReader(&c)
 	c.xdrWriter = NewXDRWriter(c.msgBuf)
 	c.compression = newCompressionStream(c.readTransport, c.writeTransport, c.flushTransport)
@@ -406,7 +406,10 @@ func (c *Client) Untrace() {
 	c.tracer = nil
 }
 
-const cryptoChunkSize = 16 * 1024
+const (
+	messageBufferSize = 4096
+	cryptoChunkSize   = 16 * 1024
+)
 
 func (c *Client) ReadSlice(datatype uint32, length int) (ServerMessage, error) {
 	opcode, err := c.xdrReader.ReadInt32()
