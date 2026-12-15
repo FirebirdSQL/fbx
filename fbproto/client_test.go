@@ -116,12 +116,13 @@ func TestClientWriteMessageBoundsEncryptionChunks(t *testing.T) {
 	client := NewClient(bytes.NewReader(nil), &output, enc)
 	codec := &recordingStreamCodec{}
 	client.SetCodec("test", codec)
+	sliceLen := cryptoChunkSize * 2
 	msg := &OpPutSlice{
 		TransactionHandle: 1,
 		ArrayHandle:       2,
-		SliceLength:       10_000,
+		SliceLength:       sliceLen,
 		SliceDescriptor:   []byte{1, 2, 3, 4},
-		Slice:             bytes.Repeat([]byte{0x5A}, 10_000),
+		Slice:             bytes.Repeat([]byte{0x5A}, sliceLen),
 	}
 	var plain bytes.Buffer
 	require.NoError(t, msg.Write(NewXDRWriter(&plain)))
@@ -129,7 +130,7 @@ func TestClientWriteMessageBoundsEncryptionChunks(t *testing.T) {
 	require.NoError(t, client.WriteMessage(msg))
 	require.Greater(t, codec.calls, 1)
 	for _, chunkLen := range codec.chunkLen {
-		require.LessOrEqual(t, chunkLen, 4096)
+		require.LessOrEqual(t, chunkLen, cryptoChunkSize)
 	}
 	require.Equal(t, encryptBytes(plain.Bytes()), output.Bytes())
 }
@@ -152,6 +153,30 @@ func TestClientWriteMessageDiscardsBufferedBytesAfterMessageError(t *testing.T) 
 	var want bytes.Buffer
 	require.NoError(t, (&OpPing{}).Write(NewXDRWriter(&want)))
 	require.Equal(t, want.Bytes(), output.Bytes())
+}
+
+type writeCounter struct {
+	writes int
+	max    int
+}
+
+func (w *writeCounter) Write(p []byte) (int, error) {
+	w.writes++
+	if len(p) > w.max {
+		w.max = len(p)
+	}
+	return len(p), nil
+}
+
+func TestClientWriteKeepsBufferIntact(t *testing.T) {
+	var output writeCounter
+	client := NewClient(bytes.NewReader(nil), &output, nil)
+	payload := bytes.Repeat([]byte{0x5A}, 8192)
+	n, err := client.Write(payload)
+	require.NoError(t, err)
+	require.Equal(t, len(payload), n)
+	require.Equal(t, 1, output.writes)
+	require.Equal(t, len(payload), output.max)
 }
 
 func encryptBytes(plain []byte) []byte {

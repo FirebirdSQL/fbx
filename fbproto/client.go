@@ -194,22 +194,9 @@ func (c *Client) readTransport(buf []byte) (n int, err error) {
 }
 
 func (c *Client) Write(buf []byte) (n int, err error) {
-	for len(buf) > 0 {
-		chunkLen := len(buf)
-		if chunkLen > 4096 {
-			chunkLen = 4096
-		}
-		written, err := c.compression.write(buf[:chunkLen])
-		n += written
-		if err != nil {
-			return n, err
-		}
-		if written != chunkLen {
-			return n, io.ErrShortWrite
-		}
-		buf = buf[chunkLen:]
-	}
-	return n, nil
+	// One compression write holds writeMu for the whole buffer. Splitting here
+	// lets CloseCompression run between the parts and fail the rest with net.ErrClosed.
+	return c.compression.write(buf)
 }
 
 func (c *Client) flushTransport() error {
