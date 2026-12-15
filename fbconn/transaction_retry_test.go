@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -171,7 +172,7 @@ func TestExecCanceledAfterTransactionStart(t *testing.T) {
 	var begin bytes.Buffer
 	require.NoError(t, (&fbproto.OpTransaction{}).Write(fbproto.NewXDRWriter(&begin)))
 	for _, mode := range []string{"new_autocommit", "previous_tx_closed", "existing_implicit", "explicit", "autocommit_off"} {
-		for _, method := range []string{"ExecImmediate", "ExecParams", "Prepare", "Statement.Exec"} {
+		for _, method := range []string{"ExecImmediate", "ExecParams", "Prepare", "Statement.Exec", "PrepareBatchStatement", "OpenBlob", "CreateBlob"} {
 			t.Run(mode+"/"+method, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
@@ -207,6 +208,12 @@ func TestExecCanceledAfterTransactionStart(t *testing.T) {
 					var st *Statement
 					st, err = conn.Prepare(ctx, sql)
 					require.Nil(t, st)
+				case "PrepareBatchStatement":
+					_, err = conn.PrepareBatchStatement(ctx, sql)
+				case "OpenBlob":
+					_, err = conn.OpenBlob(ctx, nil, 1, nil, false)
+				case "CreateBlob":
+					_, _, err = conn.CreateBlob(ctx, nil, nil)
 				case "Statement.Exec":
 					st := &Statement{
 						conn:        conn,
@@ -215,6 +222,7 @@ func TestExecCanceledAfterTransactionStart(t *testing.T) {
 					_, err = st.Exec(ctx, nil).Close()
 				}
 				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, 1, strings.Count(err.Error(), context.Canceled.Error()))
 				require.True(t, SafeToRetry(err))
 				require.Equal(t, begin.Bytes(), transport.written.Bytes(), "only BeginTx may be sent")
 
@@ -230,6 +238,69 @@ func TestExecCanceledAfterTransactionStart(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestDeadlineBeforeCleanup(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Time{})
+	defer cancel()
+	for _, step := range []string{"free statement", "rollback", "server error", "argument deadline", "result reader", "before SQL", "before commit"} {
+		t.Run(step, func(t *testing.T) {
+			transport := &prepareCleanupTestConn{}
+			conn := newDetachTestConn(transport)
+			conn.config.Autocommit = true
+			tx := &FBTransaction{Connection: conn, Handle: 42}
+			conn.internalTransaction = tx
+
+			var err error
+			switch step {
+			case "free statement":
+				err = conn.freeStatementHandleLocked(ctx, 1)
+			case "rollback":
+				err = conn.RollbackAutocommitTx(ctx, nil)
+			case "server error":
+				serverErr := &FbError{Code: "40001", Message: "deadlock"}
+				err = conn.rollbackAfterOperationError(ctx, tx, true, serverErr)
+				require.ErrorIs(t, err, serverErr)
+			case "argument deadline":
+				argErr := fmt.Errorf("encoding argument: %w", context.DeadlineExceeded)
+				err = conn.RollbackAutocommitTx(ctx, argErr)
+				require.ErrorIs(t, err, argErr)
+			case "result reader":
+				require.NoError(t, conn.lock())
+				conn.contextWatcher.Watch(ctx)
+				readErr := fmt.Errorf("reading result: %w", context.DeadlineExceeded)
+				rr := &ResultReader{fbConn: conn, ctx: ctx, boundTransaction: tx, err: readErr}
+				_, err = rr.Close()
+				require.ErrorIs(t, err, readErr)
+			case "before SQL":
+				err = conn.rollbackAfterOperationError(ctx, tx, true, newContextAlreadyDoneError(ctx))
+			case "before commit":
+				err = conn.commitInternalTx(ctx, tx)
+			}
+
+			require.True(t, conn.IsClosed())
+			waitCleanupDone(t, conn)
+			require.Empty(t, transport.written.Bytes())
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.True(t, Timeout(err))
+			require.Equal(t, step == "before SQL", SafeToRetry(err))
+			require.Equal(t, 1, strings.Count(err.Error(), context.DeadlineExceeded.Error()))
+		})
+	}
+}
+
+func TestRollbackAutocommitTxPreservesHandlerDeadline(t *testing.T) {
+	conn := newDetachTestConn(&prepareCleanupTestConn{})
+	conn.config.Autocommit = true
+	conn.internalTransaction = &FBTransaction{Connection: conn, Handle: 42}
+	conn.contextHandler = &rejectingRequestStartHandler{err: context.DeadlineExceeded}
+	cause := errors.New("encoding failed")
+
+	err := conn.RollbackAutocommitTx(t.Context(), cause)
+	require.ErrorIs(t, err, cause)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.False(t, Timeout(err), "only the custom handler reported a deadline")
+	waitCleanupDone(t, conn)
 }
 
 func TestInternalCommitLostReplyDisallowsRetry(t *testing.T) {

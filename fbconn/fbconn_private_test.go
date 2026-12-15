@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -510,6 +511,78 @@ func TestBatchSendCanceledWhileReadingSync(t *testing.T) {
 	require.True(t, b.st.conn.IsClosed())
 }
 
+func TestPrepareBatchStatementRollbackCanceled(t *testing.T) {
+	var replies, infoReply bytes.Buffer
+	w := fbproto.NewXDRWriter(&replies)
+	require.NoError(t, writeProbeResponse(w, 42)) // BeginTx
+	require.NoError(t, writeProbeResponse(w, 1))  // AllocateStatement
+	require.NoError(t, writeProbeResponse(w, 0))  // Prepare
+	info := tagLengthValue(fbproto.Isc_info_sql_stmt_type, fbproto.Isc_info_sql_stmt_update)
+	require.NoError(t, writeProbeResponseData(fbproto.NewXDRWriter(&infoReply), 0, append(info, fbproto.Isc_info_end)))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	last := &batchCancelReader{Reader: &infoReply}
+	b, _ := newBatchProtocolTest(t, io.MultiReader(&replies, last))
+	conn := b.st.conn
+	conn.config.Autocommit = true
+	conn.activeTransactions = make(map[*FBTransaction]struct{})
+	conn.activeStatements = make(map[*Statement]struct{})
+	var err error
+	conn.Encoding, err = fbproto.NewEncoding("UTF8")
+	require.NoError(t, err)
+	// Arm the hook during InfoSQL so only the subsequent rollback is canceled.
+	last.cancel = func() { conn.contextHandler = &cancelBeforeRollback{cancel: cancel} }
+	st, err := conn.PrepareBatchStatement(ctx, "update t set v = ?")
+	require.Nil(t, st)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, SafeToRetry(err), "the statement was already prepared")
+	require.True(t, conn.IsClosed())
+}
+
+func writeBatchRowError(t *testing.T, w *fbproto.XDRWriter) {
+	t.Helper()
+	// Two rows, one affected record and one failure at index 1.
+	for _, n := range []int{fbproto.Op_batch_cs, 42, 2, 2, 1, 0, 1, -1, 1, fbproto.Isc_arg_gds, fbproto.Isc_cancelled, fbproto.Isc_arg_end} {
+		require.NoError(t, w.WriteInt32(n))
+	}
+}
+
+func TestBatchExecuteRowErrorRollback(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rollback_fails=%t", fails), func(t *testing.T) {
+			var input bytes.Buffer
+			w := fbproto.NewXDRWriter(&input)
+			writeBatchRowError(t, w)
+			if fails {
+				require.NoError(t, retryTestResponse(w, fbproto.Isc_deadlock))
+			} else {
+				require.NoError(t, writeProbeResponse(w, 0))
+			}
+			b, _ := newBatchProtocolTest(t, &input)
+			conn := b.st.conn
+			conn.config.Autocommit = true
+			conn.internalTransaction = &FBTransaction{Connection: conn, Handle: 42}
+			completion, err := b.Execute(t.Context(), nil)
+			require.NotNil(t, completion)
+			require.Equal(t, []int64{1, -1}, completion.UpdateCounts)
+			require.Len(t, completion.Errors, 1)
+			require.False(t, b.HasPending())
+			require.Equal(t, fails, conn.IsClosed())
+			if fails {
+				require.ErrorIs(t, err, errBatchExecutionFailed)
+				var fbErr *FbError
+				require.ErrorAs(t, err, &fbErr)
+				require.Contains(t, fbErr.GdsCodes, fbproto.Isc_deadlock)
+				require.False(t, SafeToRetry(err))
+			} else {
+				require.NoError(t, err, "row errors are reported in the completion")
+				require.False(t, conn.ActiveBoundTx())
+			}
+		})
+	}
+}
+
 func TestBatchExecuteCancellation(t *testing.T) {
 	for _, explicit := range []bool{false, true} {
 		for _, rowError := range []bool{false, true} {
@@ -517,9 +590,7 @@ func TestBatchExecuteCancellation(t *testing.T) {
 				var input bytes.Buffer
 				w := fbproto.NewXDRWriter(&input)
 				if rowError {
-					for _, n := range []int{fbproto.Op_batch_cs, 42, 2, 2, 1, 0, 1, -1, 1, fbproto.Isc_arg_gds, fbproto.Isc_cancelled, fbproto.Isc_arg_end} {
-						require.NoError(t, w.WriteInt32(n))
-					}
+					writeBatchRowError(t, w)
 				} else {
 					require.NoError(t, retryTestResponse(w, fbproto.Isc_cancelled))
 				}
@@ -540,6 +611,7 @@ func TestBatchExecuteCancellation(t *testing.T) {
 				completion, err := b.Execute(ctx, tx)
 
 				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, 1, strings.Count(err.Error(), context.Canceled.Error()))
 				require.False(t, SafeToRetry(err))
 				require.Equal(t, !explicit, conn.IsClosed(), "an unresolved implicit transaction makes the connection unusable")
 				if explicit {

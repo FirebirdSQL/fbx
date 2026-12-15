@@ -183,7 +183,7 @@ func (st *Statement) Exec(ctx context.Context, paramValues [][]byte) *ResultRead
 	}
 	rr = st.ExecTx(ctx, tx, paramValues)
 	if rr.err != nil {
-		rr.err = st.conn.rollbackAfterStatementError(ctx, tx, startedTx, rr.err)
+		rr.err = st.conn.rollbackAfterOperationError(ctx, tx, startedTx, rr.err)
 	}
 	return rr
 }
@@ -505,7 +505,7 @@ func (fbConn *FbConn) freeStatementHandleLocked(ctx context.Context, handle int)
 	}
 	if err := ctx.Err(); err != nil {
 		fbConn.asyncClose()
-		return err
+		return normalizeTimeoutError(ctx, err)
 	}
 	if err := fbConn.withWriteLockAndFlush(func() error {
 		return fbConn.client.WriteMessage(&fbproto.OpFreeStatement{

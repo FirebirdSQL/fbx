@@ -1672,7 +1672,7 @@ func (fbConn *FbConn) Prepare(ctx context.Context, sql string) (*Statement, erro
 	}
 	st, err := fbConn.prepareTx(ctx, tx, sql, statementScopeConnection)
 	if err != nil {
-		return nil, fbConn.rollbackAfterStatementError(ctx, tx, startedTx, err)
+		return nil, fbConn.rollbackAfterOperationError(ctx, tx, startedTx, err)
 	}
 	return st, nil
 }
@@ -1901,7 +1901,7 @@ func (fbConn *FbConn) ExecImmediate(ctx context.Context, sql string) error {
 		return err
 	}
 	if err := fbConn.ExecImmediateTx(ctx, tx, sql); err != nil {
-		return fbConn.rollbackAfterStatementError(ctx, tx, startedTx, err)
+		return fbConn.rollbackAfterOperationError(ctx, tx, startedTx, err)
 	}
 	return nil
 }
@@ -2045,7 +2045,7 @@ func (fbConn *FbConn) execParamsTx(ctx context.Context, tx *FBTransaction, sql s
 			ctx:    ctx,
 			closed: true,
 		}
-		res.concludeCommand(QueryStatus{}, fbConn.rollbackAfterStatementError(ctx, tx, startedTx, err))
+		res.concludeCommand(QueryStatus{}, fbConn.rollbackAfterOperationError(ctx, tx, startedTx, err))
 		return &res
 	}
 
@@ -2053,19 +2053,18 @@ func (fbConn *FbConn) execParamsTx(ctx context.Context, tx *FBTransaction, sql s
 	rr.ownsStatement = st
 	if rr.err != nil {
 		rr.releaseOwnedStatement()
-		rr.err = fbConn.rollbackAfterStatementError(ctx, tx, startedTx, rr.err)
+		rr.err = fbConn.rollbackAfterOperationError(ctx, tx, startedTx, rr.err)
 	}
 	return rr
 }
 
-func (fbConn *FbConn) rollbackAfterStatementError(ctx context.Context, tx *FBTransaction, startedTx bool, err error) error {
+// A failure before sending the operation leaves an existing transaction alone.
+// A transaction started by this call still needs to be resolved.
+func (fbConn *FbConn) rollbackAfterOperationError(ctx context.Context, tx *FBTransaction, startedTx bool, err error) error {
 	if !startedTx && SafeToRetry(err) {
 		return err
 	}
-	if rbErr := fbConn.rollbackOwnedInternalTx(ctx, tx); rbErr != nil && !errors.Is(err, rbErr) {
-		return operationerror.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
-	}
-	return err
+	return fbConn.rollbackInternalTx(ctx, tx, err, "rollback internal tx")
 }
 
 // Commit commits internal implicit transaction
@@ -2093,9 +2092,11 @@ func (fbConn *FbConn) Rollback(ctx context.Context) error {
 }
 
 // RollbackAutocommitTx rolls back the current driver-managed transaction, if
-// any. A failed rollback makes the connection unusable.
-func (fbConn *FbConn) RollbackAutocommitTx(ctx context.Context) error {
-	return fbConn.rollbackOwnedInternalTx(ctx, fbConn.internalTransaction)
+// any. Pass nil for a direct rollback. If cause is non-nil, the result retains
+// cause and its retry policy even when rollback succeeds or is skipped.
+// A failed rollback makes the connection unusable.
+func (fbConn *FbConn) RollbackAutocommitTx(ctx context.Context, cause error) error {
+	return fbConn.rollbackInternalTx(ctx, fbConn.internalTransaction, cause, "")
 }
 
 // Disconnect ask server to close remote port
@@ -2860,39 +2861,47 @@ func (fbConn *FbConn) commitInternalTx(ctx context.Context, tx *FBTransaction) e
 	if err == nil {
 		return nil
 	}
-	if rbErr := fbConn.rollbackOwnedInternalTx(ctx, tx); rbErr != nil && !errors.Is(err, rbErr) {
-		err = operationerror.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
-	}
+	err = fbConn.rollbackInternalTx(ctx, tx, err, "rollback internal tx")
 	return &fbconnError{err: err, safeToRetry: false}
 }
 
-// rollbackInternalTxIfAutocommitOnError rolls back the connection's implicit internal
-// transaction on an error path. It skips errors that are safe to retry.
-// Callers that started tx must account for its lifetime separately.
-func (fbConn *FbConn) rollbackInternalTxIfAutocommitOnError(ctx context.Context, tx *FBTransaction, opErr error) error {
-	if SafeToRetry(opErr) {
-		return nil
-	}
-	return fbConn.rollbackOwnedInternalTx(ctx, tx)
-}
-
-// rollbackOwnedInternalTx resolves the owned transaction independently of retry.
-func (fbConn *FbConn) rollbackOwnedInternalTx(ctx context.Context, tx *FBTransaction) error {
+// rollbackInternalTx skips the rollback if ctx is already done. The optional
+// action describes a rollback failure.
+func (fbConn *FbConn) rollbackInternalTx(ctx context.Context, tx *FBTransaction, cause error, action string) error {
 	if tx == nil || tx != fbConn.internalTransaction || tx.Closed {
-		return nil
+		return cause
 	}
 	if !fbConn.config.Autocommit || fbConn.explicitTransaction || fbConn.IsClosed() {
-		return nil
+		return cause
 	}
+
 	err := ctx.Err()
+	deadlineBeforeRollback := err == context.DeadlineExceeded
 	if err == nil {
 		err = tx.Rollback(ctx)
+		if err == nil {
+			return cause
+		}
 	}
-	if err != nil {
-		// The next request must not inherit an unresolved implicit transaction.
-		fbConn.asyncClose()
+	// The next request must not inherit an unresolved implicit transaction.
+	fbConn.asyncClose()
+	if errors.Is(cause, err) {
+		// An argument encoder may already have reported the same deadline.
+		if deadlineBeforeRollback && !Timeout(cause) {
+			return &errTimeout{err: cause}
+		}
+		return cause
 	}
-	return err
+	if deadlineBeforeRollback {
+		err = &errTimeout{err: err}
+	}
+	if action != "" {
+		err = fmt.Errorf("%s: %w", action, err)
+	}
+	if cause == nil {
+		return err
+	}
+	return operationerror.Join(cause, err)
 }
 
 func (rr *ResultReader) releaseOwnedStatement() {
@@ -2920,9 +2929,7 @@ func (rr *ResultReader) Close() (QueryStatus, error) {
 
 		if rr.boundTransaction != nil && !rr.boundTransaction.Closed && rr.boundTransaction == rr.fbConn.internalTransaction && rr.fbConn.config.Autocommit && !rr.fbConn.explicitTransaction {
 			if rr.err != nil {
-				if rbErr := rr.fbConn.rollbackInternalTxIfAutocommitOnError(rr.ctx, rr.boundTransaction, rr.err); rbErr != nil {
-					rr.err = operationerror.Join(rr.err, fmt.Errorf("rollback internal tx: %w", rbErr))
-				}
+				rr.err = rr.fbConn.rollbackAfterOperationError(rr.ctx, rr.boundTransaction, false, rr.err)
 			} else if err := rr.fbConn.commitInternalTx(rr.ctx, rr.boundTransaction); err != nil {
 				rr.SetCallerErr(err)
 			}

@@ -9,7 +9,6 @@ import (
 
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/firebirdsql/fbx/fbproto/vax"
-	"github.com/firebirdsql/fbx/internal/operationerror"
 )
 
 const blobSegmentSizeMax = 65535
@@ -46,9 +45,10 @@ func (fbConn *FbConn) OpenBlob(ctx context.Context, tx *FBTransaction, blobId in
 	if fbConn == nil {
 		return nil, errors.New("blob connection is nil")
 	}
+	var startedTx bool
 	if tx == nil {
 		var err error
-		tx, _, err = fbConn.ensureInternalTransaction(ctx, nil, locked)
+		tx, startedTx, err = fbConn.ensureInternalTransaction(ctx, nil, locked)
 		if err != nil {
 			return nil, err
 		}
@@ -63,9 +63,7 @@ func (fbConn *FbConn) OpenBlob(ctx context.Context, tx *FBTransaction, blobId in
 	}, locked)
 	if err != nil {
 		if !locked {
-			if rbErr := fbConn.rollbackInternalTxIfAutocommitOnError(ctx, tx, err); rbErr != nil {
-				err = operationerror.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
-			}
+			err = fbConn.rollbackAfterOperationError(ctx, tx, startedTx, err)
 		}
 		return nil, err
 	}
@@ -77,9 +75,10 @@ func (fbConn *FbConn) CreateBlob(ctx context.Context, tx *FBTransaction, bpb []b
 	if fbConn == nil {
 		return nil, 0, errors.New("blob connection is nil")
 	}
+	var startedTx bool
 	if tx == nil {
 		var err error
-		tx, _, err = fbConn.ensureInternalTransaction(ctx, nil, false)
+		tx, startedTx, err = fbConn.ensureInternalTransaction(ctx, nil, false)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -89,10 +88,7 @@ func (fbConn *FbConn) CreateBlob(ctx context.Context, tx *FBTransaction, bpb []b
 		Bpb:               bpb,
 	}, false)
 	if err != nil {
-		if rbErr := fbConn.rollbackInternalTxIfAutocommitOnError(ctx, tx, err); rbErr != nil {
-			err = operationerror.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
-		}
-		return nil, 0, err
+		return nil, 0, fbConn.rollbackAfterOperationError(ctx, tx, startedTx, err)
 	}
 	return &remoteBlob{conn: fbConn, handle: handle}, id, nil
 }

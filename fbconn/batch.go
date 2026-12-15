@@ -157,7 +157,12 @@ func (fbConn *FbConn) PrepareBatchStatement(ctx context.Context, sql string) (*S
 	}
 	st, err := fbConn.prepareTx(ctx, tx, sql, statementScopeConnection)
 	if startedTx {
-		err = operationerror.Join(err, fbConn.rollbackOwnedInternalTx(ctx, tx))
+		prepareErr := err
+		err = fbConn.rollbackInternalTx(ctx, tx, prepareErr, "")
+		if prepareErr == nil {
+			// A cleanup failure cannot authorize repeating a successful prepare.
+			err = operationerror.WithRetry(err, false)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -390,13 +395,13 @@ func (b *Batch) Execute(ctx context.Context, tx *FBTransaction) (*BatchCompletio
 		err = operationerror.Join(errBatchExecutionFailed, normalizeTimeoutError(ctx, ctx.Err()))
 	}
 	if err != nil || completion.HasErrors() {
-		if rbErr := b.st.conn.rollbackOwnedInternalTx(ctx, execTx); rbErr != nil {
-			if err == nil {
-				err = errBatchExecutionFailed
-			}
-			err = operationerror.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
+		resultErr := b.st.conn.rollbackInternalTx(ctx, execTx, err, "rollback internal tx")
+		// Row errors live in the completion. Report them in the error chain
+		// only when rollback also failed.
+		if err == nil && resultErr != nil {
+			resultErr = operationerror.Join(errBatchExecutionFailed, resultErr)
 		}
-		return completion, err
+		return completion, resultErr
 	}
 
 	if execTx == b.st.conn.internalTransaction && b.st.conn.config.Autocommit && !b.st.conn.explicitTransaction {
