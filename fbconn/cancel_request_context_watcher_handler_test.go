@@ -395,6 +395,7 @@ func TestExecTxDefersPendingCancelResetUntilLiveRequest(t *testing.T) {
 	for _, ctx := range []context.Context{canceled, expired} {
 		_, err := st.ExecTx(ctx, tx, nil).Close()
 		require.ErrorIs(t, err, ctx.Err())
+		require.Equal(t, ctx.Err() == context.DeadlineExceeded, Timeout(err))
 		require.True(t, SafeToRetry(err))
 		require.Zero(t, transport.written.Len(), "neither reset nor Execute should be sent")
 		require.True(t, h.pendingCancelReset.Load())

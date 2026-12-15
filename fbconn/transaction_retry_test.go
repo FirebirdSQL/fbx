@@ -154,6 +154,7 @@ func TestInterruptedSQLRequestWrite(t *testing.T) {
 					select {
 					case err := <-done:
 						require.ErrorIs(t, err, cause)
+						require.Equal(t, cause != context.Canceled, Timeout(err))
 						require.False(t, SafeToRetry(err))
 						require.True(t, conn.IsClosed())
 						if cause == os.ErrDeadlineExceeded {
@@ -222,6 +223,7 @@ func TestExecCanceledAfterTransactionStart(t *testing.T) {
 					_, err = st.Exec(ctx, nil).Close()
 				}
 				require.ErrorIs(t, err, context.Canceled)
+				require.False(t, Timeout(err))
 				require.Equal(t, 1, strings.Count(err.Error(), context.Canceled.Error()))
 				require.True(t, SafeToRetry(err))
 				require.Equal(t, begin.Bytes(), transport.written.Bytes(), "only BeginTx may be sent")

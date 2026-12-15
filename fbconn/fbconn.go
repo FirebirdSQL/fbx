@@ -2586,7 +2586,7 @@ func (rr *ResultReader) NextRow() bool {
 		}
 		if fetchCanceled {
 			// A large Execute may already have reached the server before Fetch.
-			rr.concludeCommand(QueryStatus{}, &errTimeout{err: rr.ctx.Err()})
+			rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(rr.ctx, rr.ctx.Err()))
 			return false
 		}
 		rr.fetchExecuted = true
@@ -2690,8 +2690,10 @@ func (rr *ResultReader) finishDeferredExecute(stopOnCancel bool) error {
 		return ErrConnClosed
 	}
 	err := rr.fbConn.withWriteLock(func() error {
-		if stopOnCancel && rr.ctx.Err() != nil {
-			return &errTimeout{err: rr.ctx.Err()}
+		if stopOnCancel {
+			if err := rr.ctx.Err(); err != nil {
+				return err
+			}
 		}
 		return rr.fbConn.flushWithPotentialWriteReadDeadlockLocked()
 	})

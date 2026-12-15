@@ -25,8 +25,8 @@ func SafeToRetry(err error) bool {
 	return false
 }
 
-// Timeout checks if err was caused by a timeout. To be specific, it is true if err was caused within fbconn by a
-// context.DeadlineExceeded or an implementer of net.Error where Timeout() is true.
+// Timeout reports whether err contains a context deadline or network timeout
+// detected by fbconn. Manual cancellation alone returns false.
 func Timeout(err error) bool {
 	var timeoutErr *errTimeout
 	return errors.As(err, &timeoutErr)
@@ -280,8 +280,7 @@ func (e *fbconnError) Unwrap() error {
 	return e.err
 }
 
-// errTimeout occurs when an error was caused by a timeout. Specifically, it wraps an error which is
-// context.Canceled, context.DeadlineExceeded, or an implementer of net.Error where Timeout() is true.
+// errTimeout marks a timeout detected by fbconn.
 type errTimeout struct {
 	err error
 }
@@ -314,9 +313,14 @@ func (e *contextAlreadyDoneError) Unwrap() error {
 	return e.err
 }
 
-// newContextAlreadyDoneError double-wraps a context error in `contextAlreadyDoneError` and `errTimeout`.
-func newContextAlreadyDoneError(ctx context.Context) (err error) {
-	return &errTimeout{&contextAlreadyDoneError{err: ctx.Err()}}
+// newContextAlreadyDoneError marks a request stopped before it was sent.
+func newContextAlreadyDoneError(ctx context.Context) error {
+	ctxErr := ctx.Err()
+	err := &contextAlreadyDoneError{err: ctxErr}
+	if ctxErr == context.DeadlineExceeded {
+		return &errTimeout{err: err}
+	}
+	return err
 }
 
 func redactPW(connString string) string {

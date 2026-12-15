@@ -238,6 +238,7 @@ func TestDeferredExecuteCancelRequestDrainsExecuteAfterCanceledFetch(t *testing.
 	require.ErrorIs(t, err, io.EOF, "no rollback is sent after the deferred Execute drains")
 	err = <-closeDone
 	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, Timeout(err))
 	require.False(t, SafeToRetry(err))
 	require.True(t, conn.IsClosed())
 }
@@ -285,6 +286,7 @@ func TestDeferredExecuteDefaultWatcherCancellation(t *testing.T) {
 
 				synctest.Wait()
 				require.ErrorIs(t, closeErr, tc.wantErr, "Close must return while the peer is still blocked")
+				require.Equal(t, tc.wantErr == context.DeadlineExceeded, Timeout(closeErr))
 				require.False(t, SafeToRetry(closeErr))
 				require.True(t, conn.IsClosed(), "the explicit transaction has an unresolved Execute")
 				if tc.bytesRead == 0 {
