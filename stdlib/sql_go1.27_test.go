@@ -107,7 +107,6 @@ func TestScanBlobIntoRawBytes(t *testing.T) {
 	})
 }
 
-
 func TestScanBlobIntoGenericNullByteSlice(t *testing.T) {
 	testWithAllQueryExecModes(t, func(t *testing.T, db *sql.DB) {
 		var actual sql.Null[[]byte]
@@ -176,7 +175,6 @@ func TestScanBlobIntoReader(t *testing.T) {
 		require.Nil(t, actual)
 	})
 }
-
 
 func TestScanBlobPreservesMetadata(t *testing.T) {
 	for _, mode := range []fbx.QueryExecMode{fbx.QueryExecModeCacheStatement, fbx.QueryExecModeExec} {

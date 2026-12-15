@@ -39,6 +39,7 @@ func (e *Encoding) DecodeString(src []byte) (string, error) {
 	}
 	return string(decoded), nil
 }
+
 // EncodeString encodes src in the configured character set.
 func (e *Encoding) EncodeString(src string) (string, error) {
 	if _, ok := e.Encoder.Transformer.(*DummyTranscoder); ok {
