@@ -12,6 +12,70 @@ import (
 	"golang.org/x/text/transform"
 )
 
+func TestEncodingDecodeStringDummyIdentity(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		charset string
+		src     []byte
+		want    string
+	}{
+		{name: "NONE empty", charset: "NONE", src: nil, want: ""},
+		{name: "NONE empty slice", charset: "NONE", src: []byte{}, want: ""},
+		{name: "NONE raw bytes", charset: "NONE", src: []byte("raw\x00\xff"), want: "raw\x00\xff"},
+		{name: "ASCII raw bytes", charset: "ASCII", src: []byte("raw\x00\xff"), want: "raw\x00\xff"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			enc, err := NewEncoding(tt.charset)
+			require.NoError(t, err)
+
+			got, err := enc.DecodeString(tt.src)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestEncodingDecodeStringCustomDecoderSkipsDummyFastPath(t *testing.T) {
+	t.Parallel()
+
+	enc, err := NewEncoding("NONE")
+	require.NoError(t, err)
+	enc.Decoder = charmap.ISO8859_1.NewDecoder()
+
+	got, err := enc.DecodeString([]byte("\xe9"))
+	require.NoError(t, err)
+	require.Equal(t, "é", got)
+}
+
+func TestEncodingDecodeStringCustomTransformerSkipsDummyFastPath(t *testing.T) {
+	t.Parallel()
+
+	enc, err := NewEncoding("ASCII")
+	require.NoError(t, err)
+	transformer := &countingTransformer{}
+	enc.Decoder.Transformer = transformer
+
+	got, err := enc.DecodeString([]byte("hi"))
+	require.NoError(t, err)
+	require.Equal(t, "hi", got)
+	require.Positive(t, transformer.transformCalls, "custom transformer must be used")
+}
+
+type countingTransformer struct {
+	transform.NopResetter
+	transformCalls int
+}
+
+func (t *countingTransformer) Transform(dst, src []byte, atEOF bool) (int, int, error) {
+	t.transformCalls++
+	n := copy(dst, src)
+	return n, n, nil
+}
+
 func TestEncodingDecodeStringUsesReplacementDecoder(t *testing.T) {
 	t.Parallel()
 

@@ -33,6 +33,9 @@ func (e *Encoding) DecodeString(src []byte) (string, error) {
 	if e.Decoder.Transformer == utf8TextTransformer && utf8.Valid(src) {
 		return string(src), nil
 	}
+	if _, ok := e.Decoder.Transformer.(*DummyTranscoder); ok {
+		return string(src), nil
+	}
 	decoded, err := e.Decoder.Bytes(src)
 	if err != nil {
 		return "", err
