@@ -160,6 +160,23 @@ func TestNumericBinaryScanToInt64_Local(t *testing.T) {
 	assert.Equal(t, int64(123456), dst.Int64)
 }
 
+func TestNumericBinaryScanToText_Local(t *testing.T) {
+	n := fbtype.Numeric{Int: big.NewInt(-10), Exp: -2, Valid: true}
+	buf, err := fbtype.EncodeNumericBinaryFB(nil, n, -2, 4)
+	require.NoError(t, err)
+
+	var dst fbtype.Text
+	typeMetadata := fbtype.NewTypeMetadata(fbproto.SQL_TYPE_LONG, 1, 4, -2)
+	plan := fbtype.NumericCodec{}.PlanScan(nil, typeMetadata, &dst)
+	require.NotNil(t, plan)
+
+	require.NoError(t, plan.Scan(buf, &dst))
+	require.Equal(t, fbtype.Text{String: "-0.10", Valid: true}, dst)
+
+	require.NoError(t, plan.Scan(nil, &dst))
+	require.Equal(t, fbtype.Text{}, dst)
+}
+
 func TestNumericScanUsesPhysicalStorageLength(t *testing.T) {
 	tests := []struct {
 		name         string
