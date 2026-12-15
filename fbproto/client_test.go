@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sync"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -166,6 +168,58 @@ func (w *writeCounter) Write(p []byte) (int, error) {
 		w.max = len(p)
 	}
 	return len(p), nil
+}
+
+func TestConcurrentWriteMessageKeepsMessagesIntact(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	var mu sync.Mutex
+	var output bytes.Buffer
+	writer := writerFunc(func(p []byte) (int, error) {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+		mu.Lock()
+		defer mu.Unlock()
+		return output.Write(p)
+	})
+	client := NewClient(bytes.NewReader(nil), writer, nil)
+	slice := bytes.Repeat([]byte{0x5A}, 8192)
+	first := &OpPutSlice{
+		TransactionHandle: 1,
+		ArrayHandle:       2,
+		SliceLength:       len(slice),
+		SliceDescriptor:   []byte{1, 2, 3, 4},
+		Slice:             slice,
+	}
+	second := &OpPing{}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- client.WriteMessage(first)
+	}()
+	<-entered
+
+	secondDone := make(chan error, 1)
+	go func() {
+		secondDone <- client.WriteMessage(second)
+	}()
+	select {
+	case err := <-secondDone:
+		t.Fatalf("second write finished while the first was blocked: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+
+	require.NoError(t, <-firstDone)
+	require.NoError(t, <-secondDone)
+
+	var want bytes.Buffer
+	require.NoError(t, first.Write(NewXDRWriter(&want)))
+	require.NoError(t, second.Write(NewXDRWriter(&want)))
+	require.Equal(t, want.Bytes(), output.Bytes())
 }
 
 func TestClientWriteKeepsBufferIntact(t *testing.T) {

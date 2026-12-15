@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"sync"
 )
 
 type Client struct {
 	Encoding          *Encoding
 	reader            io.Reader
 	writer            io.Writer
+	msgMu             sync.Mutex
 	msgBuf            *bufio.Writer
 	plugin            string
 	codec             StreamCodec
@@ -238,6 +240,12 @@ func (c *Client) writeTransport(buf []byte) (n int, err error) {
 }
 
 func (c *Client) WriteMessage(msg ClientMessage) error {
+	// msgBuf and the XDR scratch are shared. Array slice writes, event messages,
+	// and op_cancel do not all run under fbConn.writeMu, so bufio.Writer would
+	// race and could emit the same bytes twice.
+	c.msgMu.Lock()
+	defer c.msgMu.Unlock()
+
 	err := msg.Write(c.xdrWriter)
 	if err != nil {
 		c.msgBuf.Reset(c)
