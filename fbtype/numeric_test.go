@@ -819,6 +819,22 @@ func TestParseNumericCombinesExponentsBeforeValidation(t *testing.T) {
 	}
 }
 
+func TestNumericValueValidatesAfterNormalization(t *testing.T) {
+	maxInt128 := "170141183460469231731687303715884105727"
+	for _, n := range []fbtype.Numeric{
+		{Int: big.NewInt(10), Exp: -39, Valid: true},
+		{Int: mustBigInt(t, maxInt128+"0"), Exp: -1, Valid: true},
+	} {
+		got, err := n.NumericValue()
+		require.NoError(t, err)
+		assert.Equal(t, n, got)
+	}
+
+	n := fbtype.Numeric{Int: mustBigInt(t, maxInt128), Exp: 1, Valid: true}
+	_, err := n.NumericValue()
+	require.ErrorContains(t, err, "out of range for int128")
+}
+
 func TestNumericManualUnsupportedExponentReturnsErrors(t *testing.T) {
 	for _, exp := range []int32{math.MinInt32, math.MaxInt32} {
 		t.Run(strconv.FormatInt(int64(exp), 10), func(t *testing.T) {

@@ -1150,6 +1150,11 @@ func validateNumericRepresentable(n Numeric) error {
 		return nil
 	}
 
+	if n.Exp >= -maxNumericScale && n.Exp <= 0 &&
+		n.Int.Cmp(int128Min) >= 0 && n.Int.Cmp(int128Max) <= 0 {
+		return nil
+	}
+
 	coefficient, exp := normalizeNumeric(n.Int, int64(n.Exp))
 	if exp < -int64(maxNumericScale) || exp > int64(maxNumericScale) {
 		return fmt.Errorf("numeric exponent %d is outside the supported Firebird range", exp)
