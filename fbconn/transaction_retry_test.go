@@ -142,6 +142,10 @@ func TestInterruptedSQLRequestWrite(t *testing.T) {
 					opcode, err := fbproto.NewXDRReader(peer).ReadInt32()
 					require.NoError(t, err)
 					require.Equal(t, op.opcode, opcode)
+					if conn.writeMu.TryLock() {
+						conn.writeMu.Unlock()
+						t.Error("connection write lock released before the request was complete")
+					}
 					switch cause {
 					case context.Canceled:
 						cancel()

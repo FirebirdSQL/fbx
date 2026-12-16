@@ -2326,12 +2326,9 @@ func (fbConn *FbConn) getArray(ctx context.Context, tx *FBTransaction, arrayId i
 		SliceDescriptor:   sdl,
 	}
 
-	if err := fbConn.client.WriteMessage(&opGetSlice); err != nil {
-		fbConn.asyncClose()
-		return nil, normalizeTimeoutError(ctx, err)
-	}
-
-	if err := fbConn.flushWithPotentialWriteReadDeadlock(); err != nil {
+	if err := fbConn.withWriteLockAndFlush(func() error {
+		return fbConn.client.WriteMessage(&opGetSlice)
+	}); err != nil {
 		fbConn.asyncClose()
 		return nil, normalizeTimeoutError(ctx, err)
 	}
@@ -2371,12 +2368,9 @@ func (fbConn *FbConn) putArray(ctx context.Context, tx *FBTransaction, array []b
 		Slice:             array,
 	}
 
-	if err := fbConn.client.WriteMessage(&opPutSlice); err != nil {
-		fbConn.asyncClose()
-		return nil, normalizeTimeoutError(ctx, err)
-	}
-
-	if err := fbConn.flushWithPotentialWriteReadDeadlock(); err != nil {
+	if err := fbConn.withWriteLockAndFlush(func() error {
+		return fbConn.client.WriteMessage(&opPutSlice)
+	}); err != nil {
 		fbConn.asyncClose()
 		return nil, normalizeTimeoutError(ctx, err)
 	}
