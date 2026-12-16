@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/firebirdsql/fbx/fbproto/vax"
+	"github.com/firebirdsql/fbx/internal/eventctx"
 	"github.com/stretchr/testify/require"
 )
 
@@ -24,7 +26,7 @@ func (h *testEventHandler) EventOccurred(*EventHandle) {
 }
 
 func TestQueueEventClosesConnectionAfterAuxFailure(t *testing.T) {
-	dialErr := errors.New("auxiliary dial failed")
+	dialErr := fmt.Errorf("auxiliary dial failed: %w", context.DeadlineExceeded)
 	for _, tt := range []struct {
 		name        string
 		version     int
@@ -93,7 +95,17 @@ func TestQueueEventClosesConnectionAfterAuxFailure(t *testing.T) {
 			defer cancel()
 			handle, err := newEventHandle("FBX_AUX_FAILURE", &testEventHandler{}, conn.Encoding)
 			require.NoError(t, err)
-			require.ErrorContains(t, conn.QueueEvent(ctx, handle), tt.wantError)
+			// Cover both direct callers and the event manager's separate dial context.
+			if tt.wantNetwork == "unix" {
+				ctx = eventctx.Queue{Context: ctx, ResponseTimeout: time.Second}
+			}
+			err = conn.QueueEvent(ctx, handle)
+			require.ErrorContains(t, err, tt.wantError)
+			if tt.wantNetwork != "" {
+				require.ErrorIs(t, err, dialErr)
+				require.True(t, Timeout(err))
+				require.NotErrorIs(t, err, context.Canceled)
+			}
 			require.Equal(t, tt.wantNetwork, dialNetwork)
 			require.Equal(t, tt.wantAddress, dialAddress)
 

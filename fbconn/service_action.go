@@ -55,7 +55,7 @@ func (c *ServiceConn) queryService(
 }
 
 func (c *ServiceConn) requestService(ctx context.Context, request fbproto.ClientMessage) (response *fbproto.OpResponse, err error) {
-	defer func() { err = serviceContextError(ctx, err) }()
+	defer func() { err = networkContextError(ctx, err) }()
 
 	fbConn := c.conn
 	if err := fbConn.lock(); err != nil {

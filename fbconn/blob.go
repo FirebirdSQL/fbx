@@ -9,6 +9,7 @@ import (
 
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/firebirdsql/fbx/fbproto/vax"
+	"github.com/firebirdsql/fbx/internal/operationerror"
 )
 
 const blobSegmentSizeMax = 65535
@@ -45,9 +46,10 @@ func (fbConn *FbConn) OpenBlob(ctx context.Context, tx *FBTransaction, blobId in
 	if fbConn == nil {
 		return nil, errors.New("blob connection is nil")
 	}
+	var startedTx bool
 	if tx == nil {
 		var err error
-		tx, err = fbConn.ensureInternalTransaction(ctx, nil, locked)
+		tx, startedTx, err = fbConn.ensureInternalTransaction(ctx, nil, locked)
 		if err != nil {
 			return nil, err
 		}
@@ -62,9 +64,7 @@ func (fbConn *FbConn) OpenBlob(ctx context.Context, tx *FBTransaction, blobId in
 	}, locked)
 	if err != nil {
 		if !locked {
-			if rbErr := fbConn.rollbackInternalTxIfAutocommitOnError(ctx, tx, err); rbErr != nil {
-				err = errors.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
-			}
+			err = fbConn.rollbackAfterOperationError(ctx, tx, startedTx, err)
 		}
 		return nil, err
 	}
@@ -76,9 +76,10 @@ func (fbConn *FbConn) CreateBlob(ctx context.Context, tx *FBTransaction, bpb []b
 	if fbConn == nil {
 		return nil, 0, errors.New("blob connection is nil")
 	}
+	var startedTx bool
 	if tx == nil {
 		var err error
-		tx, err = fbConn.ensureInternalTransaction(ctx, nil, false)
+		tx, startedTx, err = fbConn.ensureInternalTransaction(ctx, nil, false)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -88,10 +89,7 @@ func (fbConn *FbConn) CreateBlob(ctx context.Context, tx *FBTransaction, bpb []b
 		Bpb:               bpb,
 	}, false)
 	if err != nil {
-		if rbErr := fbConn.rollbackInternalTxIfAutocommitOnError(ctx, tx, err); rbErr != nil {
-			err = errors.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
-		}
-		return nil, 0, err
+		return nil, 0, fbConn.rollbackAfterOperationError(ctx, tx, startedTx, err)
 	}
 	return &remoteBlob{conn: fbConn, handle: handle}, id, nil
 }
@@ -132,13 +130,13 @@ func (fbConn *FbConn) openOrCreateBlob(ctx context.Context, tx *FBTransaction, m
 		return fbConn.client.WriteMessage(msg)
 	}); err != nil {
 		fbConn.asyncClose()
-		return 0, 0, err
+		return 0, 0, normalizeTimeoutError(ctx, err)
 	}
 
 	resp, err := fbConn.receiveMessage()
 	if err != nil {
 		fbConn.asyncCloseAfterRead(ctx, err)
-		return 0, 0, err
+		return 0, 0, normalizeTimeoutError(ctx, err)
 	}
 	switch m := resp.(type) {
 	case *fbproto.OpResponse:
@@ -189,6 +187,7 @@ func (b *remoteBlob) GetSegmentInto(ctx context.Context, dst []byte) (int, bool,
 			Length:     reqLen,
 		})
 	}); err != nil {
+		err = normalizeTimeoutError(ctx, err)
 		b.conn.asyncClose()
 		return 0, false, err
 	}
@@ -292,7 +291,7 @@ func (b *remoteBlob) PutSegments(ctx context.Context, segments [][]byte) (int, e
 			return nil
 		}); err != nil {
 			b.conn.asyncClose()
-			return written, err
+			return written, normalizeTimeoutError(ctx, err)
 		}
 
 		batchWritten, err := b.consumePutSegmentResponses(ctx, batch)
@@ -317,8 +316,12 @@ func (b *remoteBlob) consumePutSegmentResponses(ctx context.Context, segments []
 	for _, segment := range segments {
 		resp, err := b.conn.receiveMessage()
 		if err != nil {
+			readErr := normalizeTimeoutError(ctx, err)
 			b.conn.asyncCloseAfterRead(ctx, err)
-			return written, normalizeTimeoutError(ctx, err)
+			if firstErr != nil {
+				return written, operationerror.Join(firstErr, readErr)
+			}
+			return written, readErr
 		}
 		switch m := resp.(type) {
 		case *fbproto.OpResponse:
@@ -367,7 +370,7 @@ func (b *remoteBlob) PutSegment(ctx context.Context, segment []byte) error {
 		})
 	}); err != nil {
 		b.conn.asyncClose()
-		return err
+		return normalizeTimeoutError(ctx, err)
 	}
 
 	resp, err := b.conn.receiveMessage()
@@ -423,6 +426,7 @@ func (b *remoteBlob) Seek(ctx context.Context, offset int, seekMode int) (int64,
 			Offset:     offset,
 		})
 	}); err != nil {
+		err = normalizeTimeoutError(ctx, err)
 		b.conn.asyncClose()
 		return 0, err
 	}
@@ -481,7 +485,7 @@ func (b *remoteBlob) release(ctx context.Context, msg fbproto.ClientMessage) err
 		return b.conn.client.WriteMessage(msg)
 	}); err != nil {
 		b.conn.asyncClose()
-		return err
+		return normalizeTimeoutError(ctx, err)
 	}
 
 	resp, err := b.conn.receiveMessage()

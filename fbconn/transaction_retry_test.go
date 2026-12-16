@@ -1,6 +1,7 @@
 package fbconn
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -63,6 +65,256 @@ func retryTestResponse(w *fbproto.XDRWriter, code int) error {
 		}
 	}
 	return nil
+}
+
+func TestInterruptedSQLRequestWrite(t *testing.T) {
+	const sql = "update t set v = v + 1"
+	for _, op := range []struct {
+		name   string
+		opcode int
+		run    func(*FbConn, *FBTransaction, context.Context) error
+	}{
+		{"ExecImmediateTx", fbproto.Op_exec_immediate, func(conn *FbConn, tx *FBTransaction, ctx context.Context) error {
+			return conn.ExecImmediateTx(ctx, tx, sql)
+		}},
+		{"ExecParamsTx_prepare", fbproto.Op_allocate_statement, func(conn *FbConn, tx *FBTransaction, ctx context.Context) error {
+			return conn.ExecParamsTx(ctx, tx, sql, nil).Read().Err
+		}},
+		{"ExecImmediate_start_transaction", fbproto.Op_transaction, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
+			return conn.ExecImmediate(ctx, sql)
+		}},
+		{"CreateBlob", fbproto.Op_create_blob, func(conn *FbConn, tx *FBTransaction, ctx context.Context) error {
+			_, _, err := conn.CreateBlob(ctx, tx, nil)
+			return err
+		}},
+		{"GetSegmentInto", fbproto.Op_get_segment, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
+			_, _, err := (&remoteBlob{conn: conn}).GetSegmentInto(ctx, make([]byte, 1))
+			return err
+		}},
+		{"Seek", fbproto.Op_seek_blob, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
+			_, err := (&remoteBlob{conn: conn}).Seek(ctx, 0, io.SeekStart)
+			return err
+		}},
+		{"PutSegment", fbproto.Op_put_segment, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
+			return (&remoteBlob{conn: conn}).PutSegment(ctx, []byte("data"))
+		}},
+		{"PutSegments", fbproto.Op_put_segment, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
+			_, err := (&remoteBlob{conn: conn}).PutSegments(ctx, [][]byte{make([]byte, conn.writer.Size())})
+			return err
+		}},
+		{"CloseBlob", fbproto.Op_close_blob, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
+			return (&remoteBlob{conn: conn}).Close(ctx)
+		}},
+		{"CancelBlob", fbproto.Op_cancel_blob, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
+			return (&remoteBlob{conn: conn}).Cancel(ctx)
+		}},
+		// Small requests block in Flush. Filling the buffer forces a write inside WriteMessage.
+		{"GetSlice/flush", fbproto.Op_get_slice, func(conn *FbConn, tx *FBTransaction, ctx context.Context) error {
+			_, err := conn.getArray(ctx, tx, 1, fbproto.Isc_blr_long, 4, 4, nil)
+			return err
+		}},
+		{"GetSlice/write", fbproto.Op_get_slice, func(conn *FbConn, tx *FBTransaction, ctx context.Context) error {
+			sdl := make([]byte, conn.writer.Size())
+			_, err := conn.getArray(ctx, tx, 1, fbproto.Isc_blr_long, 4, 4, sdl)
+			return err
+		}},
+		{"PutSlice/flush", fbproto.Op_put_slice, func(conn *FbConn, tx *FBTransaction, ctx context.Context) error {
+			_, err := conn.putArray(ctx, tx, []byte{0, 0, 0, 1}, 4, nil)
+			return err
+		}},
+		{"PutSlice/write", fbproto.Op_put_slice, func(conn *FbConn, tx *FBTransaction, ctx context.Context) error {
+			data := make([]byte, conn.writer.Size())
+			_, err := conn.putArray(ctx, tx, data, len(data), nil)
+			return err
+		}},
+	} {
+		for _, cause := range []error{context.Canceled, context.DeadlineExceeded, os.ErrDeadlineExceeded} {
+			t.Run(op.name+"/"+cause.Error(), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					client, peer := net.Pipe()
+					defer func() { _ = peer.Close() }()
+					conn := newDetachTestConn(client)
+					encoding, err := fbproto.NewEncoding("UTF8")
+					require.NoError(t, err)
+					conn.Encoding = encoding
+					tx := &FBTransaction{Connection: conn, Handle: 42}
+					ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+					defer cancel()
+					if op.opcode == fbproto.Op_get_slice || op.opcode == fbproto.Op_put_slice {
+						conn.contextWatcher.Watch(ctx)
+						defer conn.contextWatcher.Unwatch()
+					}
+					done := make(chan error, 1)
+					go func() { done <- op.run(conn, tx, ctx) }()
+
+					opcode, err := fbproto.NewXDRReader(peer).ReadInt32()
+					require.NoError(t, err)
+					require.Equal(t, op.opcode, opcode)
+					if conn.writeMu.TryLock() {
+						conn.writeMu.Unlock()
+						t.Error("connection write lock released before the request was complete")
+					}
+					switch cause {
+					case context.Canceled:
+						cancel()
+					case context.DeadlineExceeded:
+						time.Sleep(time.Second)
+					case os.ErrDeadlineExceeded:
+						require.NoError(t, client.SetWriteDeadline(time.Now()))
+					}
+					synctest.Wait()
+					select {
+					case err := <-done:
+						require.ErrorIs(t, err, cause)
+						require.Equal(t, cause != context.Canceled, Timeout(err))
+						require.False(t, SafeToRetry(err))
+						require.True(t, conn.IsClosed())
+						if cause == os.ErrDeadlineExceeded {
+							require.NoError(t, ctx.Err())
+						}
+					default:
+						t.Fatal("still waiting for the peer after the interrupted write")
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestExecCanceledAfterTransactionStart(t *testing.T) {
+	var begin bytes.Buffer
+	require.NoError(t, (&fbproto.OpTransaction{}).Write(fbproto.NewXDRWriter(&begin)))
+	for _, mode := range []string{"new_autocommit", "previous_tx_closed", "existing_implicit", "explicit", "autocommit_off"} {
+		for _, method := range []string{"ExecImmediate", "ExecParams", "Prepare", "Statement.Exec", "PrepareBatchStatement", "OpenBlob", "CreateBlob"} {
+			t.Run(mode+"/"+method, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var replies bytes.Buffer
+				w := fbproto.NewXDRWriter(&replies)
+				require.NoError(t, writeProbeResponse(w, 42)) // BeginTx succeeds.
+				require.NoError(t, writeProbeResponse(w, 0))  // Later rollback by the caller.
+				transport := &prepareCleanupTestConn{}
+				conn := newDetachTestConn(transport)
+				conn.config.Autocommit = mode != "autocommit_off"
+				conn.activeTransactions = make(map[*FBTransaction]struct{})
+				// Deliver the complete BeginTx reply even as the request is canceled.
+				conn.client = fbproto.NewClient(&batchCancelReader{Reader: &replies, cancel: cancel}, conn.writer, nil)
+
+				switch mode {
+				case "previous_tx_closed":
+					conn.internalTransaction = &FBTransaction{Connection: conn, Handle: 41, Closed: true}
+				case "existing_implicit":
+					_, _, err := conn.ensureInternalTransaction(t.Context(), nil, false)
+					require.NoError(t, err)
+				case "explicit":
+					_, err := conn.StartTransaction(t.Context())
+					require.NoError(t, err)
+				}
+				const sql = "update t set v = v + 1"
+				var err error
+				switch method {
+				case "ExecImmediate":
+					err = conn.ExecImmediate(ctx, sql)
+				case "ExecParams":
+					_, err = conn.ExecParams(ctx, sql, nil).Close()
+				case "Prepare":
+					var st *Statement
+					st, err = conn.Prepare(ctx, sql)
+					require.Nil(t, st)
+				case "PrepareBatchStatement":
+					_, err = conn.PrepareBatchStatement(ctx, sql)
+				case "OpenBlob":
+					_, err = conn.OpenBlob(ctx, nil, 1, nil, false)
+				case "CreateBlob":
+					_, _, err = conn.CreateBlob(ctx, nil, nil)
+				case "Statement.Exec":
+					st := &Statement{
+						conn:        conn,
+						Description: &StatementDescription{StatementInfo: &StatementInfo{}},
+					}
+					_, err = st.Exec(ctx, nil).Close()
+				}
+				require.ErrorIs(t, err, context.Canceled)
+				require.False(t, Timeout(err))
+				require.Equal(t, 1, strings.Count(err.Error(), context.Canceled.Error()))
+				require.True(t, SafeToRetry(err))
+				require.Equal(t, begin.Bytes(), transport.written.Bytes(), "only BeginTx may be sent")
+
+				if mode == "new_autocommit" || mode == "previous_tx_closed" {
+					require.True(t, conn.IsClosed())
+					waitCleanupDone(t, conn)
+				} else {
+					require.False(t, conn.IsClosed())
+					require.True(t, conn.ActiveBoundTx())
+					require.Equal(t, 42, conn.internalTransaction.Handle)
+					require.NoError(t, conn.internalTransaction.Rollback(t.Context()))
+				}
+			})
+		}
+	}
+}
+
+func TestDeadlineBeforeCleanup(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Time{})
+	defer cancel()
+	for _, step := range []string{"free statement", "rollback", "server error", "argument deadline", "result reader", "before SQL", "before commit"} {
+		t.Run(step, func(t *testing.T) {
+			transport := &prepareCleanupTestConn{}
+			conn := newDetachTestConn(transport)
+			conn.config.Autocommit = true
+			tx := &FBTransaction{Connection: conn, Handle: 42}
+			conn.internalTransaction = tx
+
+			var err error
+			switch step {
+			case "free statement":
+				err = conn.freeStatementHandleLocked(ctx, 1)
+			case "rollback":
+				err = conn.RollbackAutocommitTx(ctx, nil)
+			case "server error":
+				serverErr := &FbError{Code: "40001", Message: "deadlock"}
+				err = conn.rollbackAfterOperationError(ctx, tx, true, serverErr)
+				require.ErrorIs(t, err, serverErr)
+			case "argument deadline":
+				argErr := fmt.Errorf("encoding argument: %w", context.DeadlineExceeded)
+				err = conn.RollbackAutocommitTx(ctx, argErr)
+				require.ErrorIs(t, err, argErr)
+			case "result reader":
+				require.NoError(t, conn.lock())
+				conn.contextWatcher.Watch(ctx)
+				readErr := fmt.Errorf("reading result: %w", context.DeadlineExceeded)
+				rr := &ResultReader{fbConn: conn, ctx: ctx, boundTransaction: tx, err: readErr}
+				_, err = rr.Close()
+				require.ErrorIs(t, err, readErr)
+			case "before SQL":
+				err = conn.rollbackAfterOperationError(ctx, tx, true, newContextAlreadyDoneError(ctx))
+			case "before commit":
+				err = conn.commitInternalTx(ctx, tx)
+			}
+
+			require.True(t, conn.IsClosed())
+			waitCleanupDone(t, conn)
+			require.Empty(t, transport.written.Bytes())
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.True(t, Timeout(err))
+			require.Equal(t, step == "before SQL", SafeToRetry(err))
+			require.Equal(t, 1, strings.Count(err.Error(), context.DeadlineExceeded.Error()))
+		})
+	}
+}
+
+func TestRollbackAutocommitTxPreservesHandlerDeadline(t *testing.T) {
+	conn := newDetachTestConn(&prepareCleanupTestConn{})
+	conn.config.Autocommit = true
+	conn.internalTransaction = &FBTransaction{Connection: conn, Handle: 42}
+	conn.contextHandler = &rejectingRequestStartHandler{err: context.DeadlineExceeded}
+	cause := errors.New("encoding failed")
+
+	err := conn.RollbackAutocommitTx(t.Context(), cause)
+	require.ErrorIs(t, err, cause)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.False(t, Timeout(err), "only the custom handler reported a deadline")
+	waitCleanupDone(t, conn)
 }
 
 func TestInternalCommitLostReplyDisallowsRetry(t *testing.T) {
@@ -281,6 +533,107 @@ func TestResultReaderCancelDuringRollbackAfterStatementError(t *testing.T) {
 		require.True(t, conn.IsClosed())
 	case <-time.After(2 * time.Second):
 		t.Fatal("canceled rollback is still waiting for the server response")
+	}
+}
+
+type cancelBeforeRollback struct {
+	DeadlineContextWatcherHandler
+	cancel context.CancelFunc
+}
+
+func (h *cancelBeforeRollback) HandleBeforeRequest() error {
+	h.cancel()
+	return nil
+}
+
+func TestPutSegmentsErrorWhileDrainingResponses(t *testing.T) {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, os.ErrDeadlineExceeded} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, peer := net.Pipe()
+				defer func() { _ = peer.Close() }()
+				conn := newDetachTestConn(client)
+				blob := &remoteBlob{conn: conn}
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+
+				segments := [][]byte{{1, 2}, {3}, {4}}
+				var written int
+				done := make(chan error, 1)
+				go func() {
+					var err error
+					written, err = blob.PutSegments(ctx, segments)
+					done <- err
+				}()
+
+				// Accept the batch, confirm the first segment and reject the second.
+				_, err := peer.Read(make([]byte, conn.writer.Size()))
+				require.NoError(t, err)
+				w := fbproto.NewXDRWriter(peer)
+				require.NoError(t, writeProbeResponse(w, 0))
+				require.NoError(t, retryTestResponse(w, fbproto.Isc_deadlock))
+				synctest.Wait()
+				require.Empty(t, done, "PutSegments must wait for the third response")
+
+				switch cause {
+				case context.Canceled:
+					cancel()
+				case context.DeadlineExceeded:
+					time.Sleep(time.Second)
+				case os.ErrDeadlineExceeded:
+					require.NoError(t, client.SetReadDeadline(time.Now()))
+				}
+				synctest.Wait()
+				require.Len(t, done, 1)
+				err = <-done
+				var fbErr *FbError
+				require.ErrorAs(t, err, &fbErr)
+				require.Equal(t, "40001", fbErr.Code)
+				require.Contains(t, fbErr.GdsCodes, fbproto.Isc_deadlock)
+				require.ErrorIs(t, err, cause)
+				require.Equal(t, cause != context.Canceled, Timeout(err))
+				require.False(t, SafeToRetry(err))
+				require.Equal(t, len(segments[0]), written)
+				require.True(t, conn.IsClosed())
+			})
+		})
+	}
+}
+
+func TestBlobErrorWithCanceledRollbackIsNotRetryable(t *testing.T) {
+	for _, method := range []string{"OpenBlob", "CreateBlob"} {
+		t.Run(method, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var responses bytes.Buffer
+			require.NoError(t, retryTestResponse(fbproto.NewXDRWriter(&responses), fbproto.Isc_deadlock))
+			transport := &prepareCleanupTestConn{}
+			conn := newDetachTestConn(transport)
+			conn.client = fbproto.NewClient(&responses, conn.writer, nil)
+			conn.internalTransaction = &FBTransaction{Connection: conn, Handle: 42}
+			conn.config.Autocommit = true
+			var blobBytes int
+			conn.config.OnFbError = func(c *FbConn, _ *FbError) bool {
+				blobBytes = transport.written.Len()
+				c.contextHandler = &cancelBeforeRollback{cancel: cancel}
+				return true
+			}
+
+			var err error
+			if method == "OpenBlob" {
+				_, err = conn.OpenBlob(ctx, nil, 1, nil, false)
+			} else {
+				_, _, err = conn.CreateBlob(ctx, nil, nil)
+			}
+			var fbErr *FbError
+			require.ErrorAs(t, err, &fbErr)
+			require.Contains(t, fbErr.GdsCodes, fbproto.Isc_deadlock)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, blobBytes, transport.written.Len(), "rollback was not sent")
+			require.True(t, conn.IsClosed())
+			waitCleanupDone(t, conn)
+			require.False(t, SafeToRetry(err))
+		})
 	}
 }
 

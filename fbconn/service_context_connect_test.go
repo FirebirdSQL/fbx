@@ -4,13 +4,64 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/stretchr/testify/require"
 )
+
+func TestConnectLookupTimeoutOnFallback(t *testing.T) {
+	config := serviceContextConfig(t, nil)
+	cfg := config.ConnectionConfig
+	cfg.Fallbacks = []*FallbackConfig{{Host: "fallback", Port: cfg.Port}}
+	first := &net.DNSError{Name: cfg.Host, Err: "no such host"}
+	cfg.LookupFunc = func(_ context.Context, host string) ([]string, error) {
+		if host == cfg.Host {
+			return nil, first
+		}
+		return nil, os.ErrDeadlineExceeded
+	}
+
+	// The first net.Error in the combined error is not a timeout.
+	_, dbErr := ConnectConfig(t.Context(), cfg)
+	_, serviceErr := ConnectServiceConfig(t.Context(), config)
+	for _, err := range []error{dbErr, serviceErr} {
+		require.ErrorIs(t, err, first)
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.True(t, Timeout(err))
+	}
+}
+
+func TestConnectCanceledDuringDial(t *testing.T) {
+	config := serviceContextConfig(t, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	dialErr := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	config.ConnectionConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		cancel()
+		return nil, dialErr
+	}
+
+	_, err := ConnectConfig(ctx, config.ConnectionConfig)
+	require.ErrorIs(t, err, dialErr)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, Timeout(err))
+}
+
+func TestServiceContextDialTimeout(t *testing.T) {
+	config := serviceContextConfig(t, nil)
+	config.ConnectionConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		return nil, os.ErrDeadlineExceeded
+	}
+	_, err := ConnectServiceConfig(t.Context(), config)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.True(t, Timeout(err))
+	require.Equal(t, 1, strings.Count(err.Error(), "timeout: "))
+}
 
 func TestServiceContextConnectFailure(t *testing.T) {
 	for _, stage := range []string{"lookup", "dial"} {

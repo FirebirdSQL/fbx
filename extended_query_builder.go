@@ -229,8 +229,7 @@ func (pb *ExtendedQueryBuilder) createBlobFromString(ctx context.Context, conn *
 		return nil, err
 	}
 	if _, err := writer.WriteString(s); err != nil {
-		_ = writer.Cancel()
-		return nil, err
+		return nil, writer.cancelOnError(err)
 	}
 	if err := writer.Close(); err != nil {
 		return nil, err
@@ -260,8 +259,7 @@ func (pb *ExtendedQueryBuilder) createBlobFromReader(ctx context.Context, conn *
 		return 0, err
 	}
 	if _, err := io.Copy(writer, r); err != nil {
-		_ = writer.Cancel()
-		return 0, err
+		return 0, writer.cancelOnError(err)
 	}
 	if err := writer.Close(); err != nil {
 		return 0, err

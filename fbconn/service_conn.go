@@ -72,7 +72,7 @@ func ConnectServiceConfig(ctx context.Context, config *ServiceConfig) (*ServiceC
 
 	fbConn, err := connectConfig(ctx, connectionConfig, connectTargetService)
 	if err != nil {
-		return nil, serviceContextError(ctx, err)
+		return nil, withContextError(err, ctx.Err())
 	}
 	return &ServiceConn{conn: fbConn}, nil
 }
@@ -160,7 +160,7 @@ func putServiceAttachTag(spb *fbproto.XPBWriter, tag byte) {
 // underlying network connection. It is safe to call Close more than once.
 // The context limits the time available for the clean detach.
 func (c *ServiceConn) Close(ctx context.Context) (err error) {
-	defer func() { err = serviceContextError(ctx, err) }()
+	defer func() { err = networkContextError(ctx, err) }()
 
 	if c == nil || c.conn == nil {
 		return nil

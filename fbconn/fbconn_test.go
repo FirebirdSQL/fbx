@@ -415,6 +415,37 @@ func TestConnectWithValidateConnect(t *testing.T) {
 	}
 }
 
+func TestConnectCallbackError(t *testing.T) {
+	for _, name := range []string{"ValidateConnect", "AfterConnect"} {
+		for _, outcome := range []string{"active", "canceled"} {
+			t.Run(name+"/"+outcome, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				config, err := fbconn.ParseConfig(os.Getenv("FBX_TEST_DATABASE"))
+				require.NoError(t, err)
+				callbackErr := fmt.Errorf("application deadline: %w", context.DeadlineExceeded)
+				callback := func(context.Context, *fbconn.FbConn) error {
+					if outcome == "canceled" {
+						cancel()
+					}
+					return callbackErr
+				}
+				if name == "ValidateConnect" {
+					config.ValidateConnect = callback
+				} else {
+					config.AfterConnect = callback
+				}
+
+				conn, err := fbconn.ConnectConfig(ctx, config)
+				require.Nil(t, conn)
+				require.ErrorIs(t, err, callbackErr)
+				require.Equal(t, outcome == "canceled", errors.Is(err, context.Canceled))
+				require.False(t, fbconn.Timeout(err))
+			})
+		}
+	}
+}
+
 func TestConnectWithValidateConnectTargetSessionAttrsReadWrite(t *testing.T) {
 	t.Parallel()
 

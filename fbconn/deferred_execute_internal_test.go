@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -238,6 +239,7 @@ func TestDeferredExecuteCancelRequestDrainsExecuteAfterCanceledFetch(t *testing.
 	require.ErrorIs(t, err, io.EOF, "no rollback is sent after the deferred Execute drains")
 	err = <-closeDone
 	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, Timeout(err))
 	require.False(t, SafeToRetry(err))
 	require.True(t, conn.IsClosed())
 }
@@ -285,6 +287,7 @@ func TestDeferredExecuteDefaultWatcherCancellation(t *testing.T) {
 
 				synctest.Wait()
 				require.ErrorIs(t, closeErr, tc.wantErr, "Close must return while the peer is still blocked")
+				require.Equal(t, tc.wantErr == context.DeadlineExceeded, Timeout(closeErr))
 				require.False(t, SafeToRetry(closeErr))
 				require.True(t, conn.IsClosed(), "the explicit transaction has an unresolved Execute")
 				if tc.bytesRead == 0 {
@@ -297,6 +300,54 @@ func TestDeferredExecuteDefaultWatcherCancellation(t *testing.T) {
 				trailing, err := io.ReadAll(peer)
 				require.NoError(t, err)
 				require.Empty(t, trailing)
+			})
+		})
+	}
+}
+
+func TestDeferredExecuteErrorWhileDrainingFetch(t *testing.T) {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, os.ErrDeadlineExceeded} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				conn, st, peer, wire := newDeferredExecutePipe(t)
+				conn.explicitTransaction = true
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				rr := st.ExecTx(ctx, st.transaction, nil)
+				require.True(t, rr.deferredExecute)
+				executeLen := conn.writer.Buffered()
+				done := make(chan error, 1)
+				go func() { done <- rr.Read().Err }()
+
+				packet := make([]byte, conn.writer.Size())
+				n, err := peer.Read(packet)
+				require.NoError(t, err)
+				require.GreaterOrEqual(t, n, executeLen+4)
+				require.EqualValues(t, fbproto.Op_execute, binary.BigEndian.Uint32(packet))
+				require.EqualValues(t, fbproto.Op_fetch, binary.BigEndian.Uint32(packet[executeLen:]))
+				require.NoError(t, retryTestResponse(fbproto.NewXDRWriter(peer), fbproto.Isc_bad_skip_param))
+				synctest.Wait()
+				require.Empty(t, done, "Read must wait for the Fetch response")
+
+				switch cause {
+				case context.Canceled:
+					cancel()
+				case context.DeadlineExceeded:
+					time.Sleep(time.Second)
+				case os.ErrDeadlineExceeded:
+					require.NoError(t, wire.SetReadDeadline(time.Now()))
+				}
+				synctest.Wait()
+				require.Len(t, done, 1, "Read must return without the Fetch response")
+				err = <-done
+				var fbErr *FbError
+				require.ErrorAs(t, err, &fbErr)
+				require.Equal(t, "42000", fbErr.Code)
+				require.Contains(t, fbErr.GdsCodes, fbproto.Isc_bad_skip_param)
+				require.ErrorIs(t, err, cause)
+				require.Equal(t, cause != context.Canceled, Timeout(err))
+				require.False(t, SafeToRetry(err))
+				require.True(t, conn.IsClosed())
 			})
 		})
 	}

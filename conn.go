@@ -783,9 +783,7 @@ optionLoop:
 	if mayStartImplicitTx && err != nil {
 		// Canceling before Prepare or Execute can leave the transaction open
 		// even when the SQL is safe to retry.
-		if rbErr := c.fbConn.RollbackAutocommitTx(ctx); rbErr != nil && !errors.Is(err, rbErr) {
-			err = operationerror.Join(err, rbErr)
-		}
+		err = c.fbConn.RollbackAutocommitTx(ctx, err)
 	}
 	return commandTag, err
 }

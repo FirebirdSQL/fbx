@@ -1,12 +1,63 @@
 package fbconn
 
 import (
+	"context"
+	"encoding/binary"
 	"testing"
+	"time"
 
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/firebirdsql/fbx/internal/fbio"
 	"github.com/stretchr/testify/require"
 )
+
+func TestExecParamsTxCanceledDuringPrepareInfo(t *testing.T) {
+	for _, phase := range []string{"writing_request", "reading_response"} {
+		t.Run(phase, func(t *testing.T) {
+			conn, tx, peer := retryTestTransaction(t)
+			var err error
+			conn.Encoding, err = fbproto.NewEncoding("UTF8")
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := conn.ExecParamsTx(ctx, tx, "select 1 from rdb$database", nil).Close()
+				done <- err
+			}()
+
+			readRequest := func(buf []byte, wantOpcode int) {
+				t.Helper()
+				n, err := peer.Read(buf)
+				require.NoError(t, err)
+				require.GreaterOrEqual(t, n, 4)
+				require.Equal(t, wantOpcode, int(binary.BigEndian.Uint32(buf)))
+			}
+			// The driver flushes Allocate and Prepare together in a single short write.
+			var packet [1024]byte
+			readRequest(packet[:], fbproto.Op_allocate_statement)
+			w := fbproto.NewXDRWriter(peer)
+			require.NoError(t, writeProbeResponse(w, 42))
+			require.NoError(t, writeProbeResponse(w, 0))
+
+			if phase == "writing_request" {
+				readRequest(packet[:4], fbproto.Op_info_sql)
+			} else {
+				readRequest(packet[:], fbproto.Op_info_sql)
+				require.NoError(t, w.WriteInt32(fbproto.Op_response))
+			}
+			cancel()
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, context.Canceled)
+				require.False(t, SafeToRetry(err))
+				require.True(t, conn.IsClosed())
+			case <-time.After(2 * time.Second):
+				t.Fatal("canceled Prepare is still waiting for the peer")
+			}
+		})
+	}
+}
 
 func tagLengthValue(tag byte, value int) []byte {
 	data := fbio.AppendInt32LE(nil, int32(value))
