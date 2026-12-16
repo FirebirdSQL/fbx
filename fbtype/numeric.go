@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"math/big"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -344,7 +343,10 @@ func (n Numeric) numberTextBytes() []byte {
 	digitCount := int64(len(buf) - signLen)
 	if digitCount > scale {
 		pointIndex := len(buf) - int(scale)
-		return slices.Insert(buf, pointIndex, '.')
+		buf = append(buf, 0)
+		copy(buf[pointIndex+1:], buf[pointIndex:])
+		buf[pointIndex] = '.'
+		return buf
 	}
 
 	digitsWithoutSign := buf[signLen:]
