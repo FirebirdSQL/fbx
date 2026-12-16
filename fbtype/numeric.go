@@ -1150,8 +1150,9 @@ func validateNumericRepresentable(n Numeric) error {
 		return nil
 	}
 
+	// Only -2^127 fits in signed INT128 with a 128-bit magnitude.
 	if n.Exp >= -maxNumericScale && n.Exp <= 0 &&
-		n.Int.Cmp(int128Min) >= 0 && n.Int.Cmp(int128Max) <= 0 {
+		(n.Int.BitLen() < 128 || n.Int.Cmp(int128Min) == 0) {
 		return nil
 	}
 
