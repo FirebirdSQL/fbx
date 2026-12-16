@@ -402,6 +402,14 @@ func (rows *baseRows) Values() ([]any, error) {
 
 		if dt, ok := rows.typeMap.TypeForTypeID(fd.Type, fd.Subtype); ok {
 			typeMetadata := fbtype.NewTypeMetadata(fd.Type, fd.Subtype, fd.Length, fd.Scale)
+			if arr := fd.ArrayData; arr != nil {
+				arrayData, err := fbtype.NewArrayData(arr.TypeId, arr.SubType, arr.Length, arr.Scale, arr.Dimensions)
+				if err != nil {
+					rows.fatal(fmt.Errorf("decode array column %d (%s): %w", i, fd.Name, err))
+					return nil, rows.Err()
+				}
+				typeMetadata.SetArrayMetadata(arrayData)
+			}
 			value, err := dt.Codec.DecodeValue(rows.typeMap, typeMetadata, buf)
 			if err != nil {
 				rows.fatal(err)
