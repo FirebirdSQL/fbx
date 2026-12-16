@@ -1543,8 +1543,7 @@ func TestNumericFastPathNullAndErrors(t *testing.T) {
 	codec := fbtype.NumericCodec{}
 	metadata := fbtype.NewTypeMetadata(fbproto.SQL_TYPE_INT64, 1, 8, -2)
 
-	var n fbtype.Numeric
-	n = mustParseNumeric(t, "42")
+	n := mustParseNumeric(t, "42")
 	require.NoError(t, m.Scan(metadata, nil, &n))
 	assert.Equal(t, fbtype.Numeric{}, n)
 
@@ -1563,18 +1562,15 @@ func TestNumericFastPathNullAndErrors(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, "stale", s)
 
-	var text fbtype.Text
-	text = fbtype.Text{String: "stale", Valid: true}
+	text := fbtype.Text{String: "stale", Valid: true}
 	require.NoError(t, m.Scan(metadata, nil, &text))
 	assert.Equal(t, fbtype.Text{}, text)
 
-	var i8 fbtype.Int8
-	i8 = fbtype.Int8{Int64: 7, Valid: true}
+	i8 := fbtype.Int8{Int64: 7, Valid: true}
 	require.NoError(t, m.Scan(metadata, nil, &i8))
 	assert.Equal(t, fbtype.Int8{}, i8)
 
-	var f8 fbtype.Float8
-	f8 = fbtype.Float8{Float64: 1, Valid: true}
+	f8 := fbtype.Float8{Float64: 1, Valid: true}
 	require.NoError(t, m.Scan(metadata, nil, &f8))
 	assert.Equal(t, fbtype.Float8{}, f8)
 
