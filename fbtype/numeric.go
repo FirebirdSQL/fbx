@@ -1155,6 +1155,11 @@ func validateNumericRepresentable(n Numeric) error {
 		return nil
 	}
 
+	// Even 2^63 * 10^19 is less than 2^127.
+	if n.Exp > 0 && n.Exp <= 19 && n.Int.IsInt64() {
+		return nil
+	}
+
 	coefficient, exp := normalizeNumeric(n.Int, int64(n.Exp))
 	if exp < -int64(maxNumericScale) || exp > int64(maxNumericScale) {
 		return fmt.Errorf("numeric exponent %d is outside the supported Firebird range", exp)
