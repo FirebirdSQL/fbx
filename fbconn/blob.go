@@ -186,6 +186,7 @@ func (b *remoteBlob) GetSegmentInto(ctx context.Context, dst []byte) (int, bool,
 			Length:     reqLen,
 		})
 	}); err != nil {
+		err = normalizeTimeoutError(ctx, err)
 		b.conn.asyncClose()
 		return 0, false, err
 	}
@@ -420,6 +421,7 @@ func (b *remoteBlob) Seek(ctx context.Context, offset int, seekMode int) (int64,
 			Offset:     offset,
 		})
 	}); err != nil {
+		err = normalizeTimeoutError(ctx, err)
 		b.conn.asyncClose()
 		return 0, err
 	}

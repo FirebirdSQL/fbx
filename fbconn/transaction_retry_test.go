@@ -87,6 +87,14 @@ func TestInterruptedSQLRequestWrite(t *testing.T) {
 			_, _, err := conn.CreateBlob(ctx, tx, nil)
 			return err
 		}},
+		{"GetSegmentInto", fbproto.Op_get_segment, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
+			_, _, err := (&remoteBlob{conn: conn}).GetSegmentInto(ctx, make([]byte, 1))
+			return err
+		}},
+		{"Seek", fbproto.Op_seek_blob, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
+			_, err := (&remoteBlob{conn: conn}).Seek(ctx, 0, io.SeekStart)
+			return err
+		}},
 		{"PutSegment", fbproto.Op_put_segment, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
 			return (&remoteBlob{conn: conn}).PutSegment(ctx, []byte("data"))
 		}},

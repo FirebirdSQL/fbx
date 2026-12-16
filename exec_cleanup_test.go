@@ -2,12 +2,14 @@ package fbx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/firebirdsql/fbx/fbconn"
@@ -259,6 +261,48 @@ func connectWithPartialStatementWrite(t *testing.T, config *ConnConfig) (*Conn, 
 		return wire, nil
 	}
 	return mustConnect(t, cfg), wire
+}
+
+func TestExecBlobReaderErrorDuringCancelBlob(t *testing.T) {
+	dsn := os.Getenv("FBX_TEST_DATABASE")
+	if dsn == "" {
+		t.Skip("FBX_TEST_DATABASE is not configured")
+	}
+	config := mustParseConfig(t, dsn)
+	config.DefaultQueryExecMode = QueryExecModeCacheStatement
+	conn, wire := connectWithPartialStatementWrite(t, config)
+	defer func() { _ = conn.Close(t.Context()) }()
+
+	// No automatic rollback or statement cleanup can add the cancellation error.
+	tx, err := conn.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(t.Context()) }()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client := conn.FbConn().Client()
+	client.Trace(cleanupTraceFunc(func(p []byte) {
+		if strings.HasPrefix(string(p), "C\tCancelBlob") {
+			wire.holdNext = true
+		}
+	}), fbproto.TracerOptions{SuppressTimestamps: true})
+	defer client.Untrace()
+	var guard *time.Timer
+	wire.onPartial = func() {
+		cancel()
+		guard = time.AfterFunc(4*time.Second, func() { _ = wire.pipe.Close() })
+	}
+
+	readErr := errors.New("cannot read BLOB source")
+	const sql = "select octet_length(cast(? as blob sub_type binary)) from rdb$database"
+	_, err = tx.Exec(ctx, sql, iotest.ErrReader(readErr))
+	require.NotNil(t, guard, "CancelBlob must reach the socket")
+	require.True(t, guard.Stop(), "Exec kept waiting for CancelBlob after cancellation")
+	require.ErrorIs(t, err, readErr)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, fbconn.Timeout(err))
+	require.False(t, fbconn.SafeToRetry(err))
+	require.True(t, conn.IsClosed())
 }
 
 func TestPrepareArrayHelperCleanupFailure(t *testing.T) {
