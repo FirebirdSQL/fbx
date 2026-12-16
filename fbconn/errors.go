@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/firebirdsql/fbx/fbproto"
+	"github.com/firebirdsql/fbx/internal/operationerror"
 )
 
 // SafeToRetry reports whether the failed call is guaranteed not to have sent its
@@ -27,6 +28,8 @@ func SafeToRetry(err error) bool {
 
 // Timeout reports whether err contains a context deadline or network timeout
 // detected by fbconn. Manual cancellation alone returns false.
+// Timeouts from application code such as ValidateConnect, AfterConnect or a
+// service output writer count only if a nested fbconn call marked them.
 func Timeout(err error) bool {
 	var timeoutErr *errTimeout
 	return errors.As(err, &timeoutErr)
@@ -150,6 +153,14 @@ type perDialConnectError struct {
 	err              error
 }
 
+func (c *connectOneConfig) wrapError(msg string, err error) *perDialConnectError {
+	return &perDialConnectError{
+		address:          c.address,
+		originalHostname: c.originalHostname,
+		err:              fmt.Errorf("%s: %w", msg, err),
+	}
+}
+
 func (e *perDialConnectError) Error() string {
 	return fmt.Sprintf("%s (%s): %s", e.address, e.originalHostname, e.err.Error())
 }
@@ -210,9 +221,43 @@ func (e *ParseConfigError) Unwrap() error {
 	return e.err
 }
 
-func normalizeTimeoutError(ctx context.Context, err error) error {
+// withContextError preserves the original failure and retry policy. Only the
+// request's own deadline can add a timeout marker to a callback error.
+func withContextError(err, ctxErr error) error {
+	if err == nil || ctxErr == nil {
+		return err
+	}
+	if !errors.Is(err, ctxErr) {
+		err = operationerror.Join(err, ctxErr)
+	}
+	if ctxErr == context.DeadlineExceeded && !Timeout(err) {
+		return &errTimeout{err: err}
+	}
+	return err
+}
+
+// networkContextError keeps the original network failure and its retry policy
+// when the context also ends. Classify each attempt before joining failures.
+func networkContextError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return withContextError(err, ctxErr)
+	}
+	if isNetworkTimeout(err) && !Timeout(err) {
+		return &errTimeout{err: err}
+	}
+	return err
+}
+
+func isNetworkTimeout(err error) bool {
 	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func normalizeTimeoutError(ctx context.Context, err error) error {
+	if isNetworkTimeout(err) {
 		switch ctx.Err() {
 		case context.Canceled:
 			// Since the timeout was caused by a context cancellation, the actual error is context.Canceled not the timeout error.
@@ -236,8 +281,7 @@ func normalizeConnClosedError(err error) error {
 	}
 
 	// Keep timeout errors intact.
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
+	if isNetworkTimeout(err) {
 		return err
 	}
 

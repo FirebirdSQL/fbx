@@ -233,6 +233,7 @@ func ConnectConfig(ctx context.Context, config *Config) (*FbConn, error) {
 	if config.AfterConnect != nil {
 		err := config.AfterConnect(ctx, fbConn)
 		if err != nil {
+			err = withContextError(err, ctx.Err())
 			_ = fbConn.conn.Close()
 			return nil, &ConnectError{Config: config, err: fmt.Errorf("AfterConnect error: %w", err)}
 		}
@@ -579,7 +580,7 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 
 		ips, err := config.LookupFunc(ctx, fb.Host)
 		if err != nil {
-			allErrors = append(allErrors, err)
+			allErrors = append(allErrors, networkContextError(ctx, err))
 			continue
 		}
 
@@ -702,17 +703,16 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 
 	newPerDialConnectError := func(msg string, err error) *perDialConnectError {
 		if target == connectTargetService {
-			err = serviceContextError(ctx, err)
+			err = networkContextError(ctx, err)
 		} else {
 			err = normalizeTimeoutError(ctx, err)
 		}
-		e := &perDialConnectError{address: connectConfig.address, originalHostname: connectConfig.originalHostname, err: fmt.Errorf("%s: %w", msg, err)}
-		return e
+		return connectConfig.wrapError(msg, err)
 	}
 
 	fbConn.conn, err = config.DialFunc(ctx, connectConfig.network, connectConfig.address)
 	if err != nil {
-		return nil, newPerDialConnectError("dial error", err)
+		return nil, connectConfig.wrapError("dial error", networkContextError(ctx, err))
 	}
 
 	fbConn.contextHandler = config.BuildContextWatcherHandler(fbConn)
@@ -989,8 +989,9 @@ connectLoop:
 		err = config.ValidateConnect(ctx, fbConn)
 		if err != nil {
 			if _, ok := err.(*NotPreferredError); !ignoreNotPreferredErr || !ok {
+				err = withContextError(err, ctx.Err())
 				_ = fbConn.conn.Close()
-				return nil, newPerDialConnectError("ValidateConnect failed", err)
+				return nil, connectConfig.wrapError("ValidateConnect failed", err)
 			}
 		}
 	}

@@ -66,6 +66,7 @@ func (fbConn *FbConn) ensureEventChannel(ctx context.Context) (*eventChannel, er
 	// After advertising the address, the server waits for this connection.
 	dialCtx, cancel := eventctx.ForResponse(ctx)
 	auxConn, err := fbConn.config.DialFunc(dialCtx, network, address)
+	err = networkContextError(dialCtx, err)
 	cancel()
 	if err != nil {
 		fbConn.abortAuxEventConnection()

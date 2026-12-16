@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -198,12 +199,13 @@ func TestServiceContextWriterFailureDisallowsRetry(t *testing.T) {
 			t.Run(name+"/"+outcome, func(t *testing.T) {
 				ctx, interrupt, want := serviceContextTestContext(t, outcome)
 				conn, done := newServiceContextProbe(t, "writer", nil)
-				writerErr := &fbconnError{msg: "writer failed", safeToRetry: true}
+				writerErr := &fbconnError{msg: "writer failed", err: os.ErrDeadlineExceeded, safeToRetry: true}
 				require.True(t, SafeToRetry(writerErr))
 				err := call(ctx, conn, serviceContextWriter{interrupt: interrupt, err: writerErr})
 				require.NoError(t, conn.Close(context.Background()))
 				require.NoError(t, <-done)
 				require.ErrorIs(t, err, writerErr)
+				require.False(t, Timeout(err), "the writer timed out independently of the service request")
 				requireServiceContextCause(t, err, want)
 				require.False(t, SafeToRetry(err))
 			})
