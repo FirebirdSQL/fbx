@@ -487,3 +487,55 @@ func TestCloseCompressionWaitsForActiveCompressedWrite(t *testing.T) {
 		t.Fatal("CloseCompression did not finish")
 	}
 }
+
+func TestCloseCompressionDuringWriteCompletesSourceBuffer(t *testing.T) {
+	payload := bytes.Repeat([]byte("payload chunk "), 512)
+	var wire bytes.Buffer
+	transport := newArmableBlockingWriter(&wire)
+	client := NewClient(nil, transport, nil)
+	require.NoError(t, client.EnableCompression())
+
+	transport.arm()
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := client.Write(payload)
+		writeDone <- err
+	}()
+	select {
+	case <-transport.writeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("compressed write did not block on the transport")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- client.CloseCompression()
+	}()
+	select {
+	case err := <-closeDone:
+		transport.release()
+		t.Fatalf("CloseCompression completed during an active write: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	transport.release()
+	select {
+	case err := <-writeDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("compressed write did not finish")
+	}
+	select {
+	case err := <-closeDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("CloseCompression did not finish")
+	}
+
+	zr, err := zlib.NewReader(bytes.NewReader(wire.Bytes()))
+	require.NoError(t, err)
+	decoded, err := io.ReadAll(zr)
+	require.NoError(t, err)
+	require.NoError(t, zr.Close())
+	require.Equal(t, payload, decoded)
+}

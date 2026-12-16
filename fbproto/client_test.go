@@ -157,6 +157,38 @@ func TestClientWriteMessageDiscardsBufferedBytesAfterMessageError(t *testing.T) 
 	require.Equal(t, want.Bytes(), output.Bytes())
 }
 
+type failOnceWriter struct {
+	inner *bytes.Buffer
+	armed bool
+}
+
+func (w *failOnceWriter) Write(p []byte) (int, error) {
+	if w.armed {
+		w.armed = false
+		return 0, io.ErrClosedPipe
+	}
+	return w.inner.Write(p)
+}
+
+func TestClientWriteMessageResetsMsgBufAfterFlushError(t *testing.T) {
+	var output bytes.Buffer
+	transport := &failOnceWriter{inner: &output, armed: true}
+	client := NewClient(bytes.NewReader(nil), transport, nil)
+	msg := &OpExecute{
+		Kind:              Op_execute,
+		StatementHandle:   1,
+		TransactionHandle: 2,
+		SQLDataBlr:        []byte{1, 2, 3, 4},
+	}
+	require.ErrorIs(t, client.WriteMessage(msg), io.ErrClosedPipe)
+	require.Empty(t, output.Bytes())
+	require.NoError(t, client.WriteMessage(&OpPing{}))
+
+	var want bytes.Buffer
+	require.NoError(t, (&OpPing{}).Write(NewXDRWriter(&want)))
+	require.Equal(t, want.Bytes(), output.Bytes())
+}
+
 type writeCounter struct {
 	writes int
 	max    int
