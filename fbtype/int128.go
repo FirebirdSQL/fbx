@@ -824,15 +824,22 @@ func ParseInt128(s string) (Int128, error) {
 }
 
 func int128SetFromBinary(dst *big.Int, src []byte) error {
-	r := fbio.NewReader(src)
-	b := r.Bytes(16)
-	if err := r.Finish(); err != nil {
-		return fmt.Errorf("int128: %w", err)
+	if len(src) < 16 {
+		return fmt.Errorf("int128: %w", fmt.Errorf("%w: %d needed at offset %d, %d remain", fbio.ErrInsufficientBytes, 16, 0, len(src)))
+	}
+	if len(src) > 16 {
+		return fmt.Errorf("int128: %w", fmt.Errorf("%d unexpected trailing bytes at offset %d", len(src)-16, 16))
 	}
 
-	dst.SetBytes(b)
+	hi := binary.BigEndian.Uint64(src[:8])
+	lo := binary.BigEndian.Uint64(src[8:])
+	if (hi == 0 && lo <= math.MaxInt64) || (hi == ^uint64(0) && lo >= 0x8000000000000000) {
+		dst.SetInt64(int64(lo))
+		return nil
+	}
 
-	if b[0]&0x80 != 0 {
+	dst.SetBytes(src)
+	if src[0]&0x80 != 0 {
 		dst.Sub(dst, int128TwoPow128)
 	}
 
