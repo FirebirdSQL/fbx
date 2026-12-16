@@ -238,9 +238,9 @@ func (c *Client) writeTransport(buf []byte) (n int, err error) {
 }
 
 func (c *Client) WriteMessage(msg ClientMessage) error {
-	// msgBuf and the XDR scratch are shared. Array slice writes, event messages,
-	// and op_cancel do not all run under fbConn.writeMu, so bufio.Writer would
-	// race and could emit the same bytes twice.
+	// msgBuf is shared by every WriteMessage call. Array slice writes, event messages,
+	// and op_cancel do not all run under fbConn.writeMu, so concurrent use of
+	// bufio.Writer could race and emit the same bytes twice.
 	c.msgMu.Lock()
 	defer c.msgMu.Unlock()
 
