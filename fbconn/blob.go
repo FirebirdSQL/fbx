@@ -9,6 +9,7 @@ import (
 
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/firebirdsql/fbx/fbproto/vax"
+	"github.com/firebirdsql/fbx/internal/operationerror"
 )
 
 const blobSegmentSizeMax = 65535
@@ -315,8 +316,12 @@ func (b *remoteBlob) consumePutSegmentResponses(ctx context.Context, segments []
 	for _, segment := range segments {
 		resp, err := b.conn.receiveMessage()
 		if err != nil {
+			readErr := normalizeTimeoutError(ctx, err)
 			b.conn.asyncCloseAfterRead(ctx, err)
-			return written, normalizeTimeoutError(ctx, err)
+			if firstErr != nil {
+				return written, operationerror.Join(firstErr, readErr)
+			}
+			return written, readErr
 		}
 		switch m := resp.(type) {
 		case *fbproto.OpResponse:

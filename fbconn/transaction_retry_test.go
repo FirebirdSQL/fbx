@@ -546,6 +546,60 @@ func (h *cancelBeforeRollback) HandleBeforeRequest() error {
 	return nil
 }
 
+func TestPutSegmentsErrorWhileDrainingResponses(t *testing.T) {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, os.ErrDeadlineExceeded} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, peer := net.Pipe()
+				defer func() { _ = peer.Close() }()
+				conn := newDetachTestConn(client)
+				blob := &remoteBlob{conn: conn}
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+
+				segments := [][]byte{{1, 2}, {3}, {4}}
+				var written int
+				done := make(chan error, 1)
+				go func() {
+					var err error
+					written, err = blob.PutSegments(ctx, segments)
+					done <- err
+				}()
+
+				// Accept the batch, confirm the first segment and reject the second.
+				_, err := peer.Read(make([]byte, conn.writer.Size()))
+				require.NoError(t, err)
+				w := fbproto.NewXDRWriter(peer)
+				require.NoError(t, writeProbeResponse(w, 0))
+				require.NoError(t, retryTestResponse(w, fbproto.Isc_deadlock))
+				synctest.Wait()
+				require.Empty(t, done, "PutSegments must wait for the third response")
+
+				switch cause {
+				case context.Canceled:
+					cancel()
+				case context.DeadlineExceeded:
+					time.Sleep(time.Second)
+				case os.ErrDeadlineExceeded:
+					require.NoError(t, client.SetReadDeadline(time.Now()))
+				}
+				synctest.Wait()
+				require.Len(t, done, 1)
+				err = <-done
+				var fbErr *FbError
+				require.ErrorAs(t, err, &fbErr)
+				require.Equal(t, "40001", fbErr.Code)
+				require.Contains(t, fbErr.GdsCodes, fbproto.Isc_deadlock)
+				require.ErrorIs(t, err, cause)
+				require.Equal(t, cause != context.Canceled, Timeout(err))
+				require.False(t, SafeToRetry(err))
+				require.Equal(t, len(segments[0]), written)
+				require.True(t, conn.IsClosed())
+			})
+		})
+	}
+}
+
 func TestBlobErrorWithCanceledRollbackIsNotRetryable(t *testing.T) {
 	for _, method := range []string{"OpenBlob", "CreateBlob"} {
 		t.Run(method, func(t *testing.T) {
