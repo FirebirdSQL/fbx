@@ -196,8 +196,6 @@ func (c *Client) readTransport(buf []byte) (n int, err error) {
 }
 
 func (c *Client) Write(buf []byte) (n int, err error) {
-	// One compression write holds writeMu for the whole buffer. Splitting here
-	// lets CloseCompression run between the parts and fail the rest with net.ErrClosed.
 	return c.compression.write(buf)
 }
 
