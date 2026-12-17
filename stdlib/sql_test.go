@@ -846,6 +846,43 @@ func TestConnQueryArrayDriverValueOwnsFetchBuffer(t *testing.T) {
 	require.Equal(t, []int64{1, 2, 3}, firstValues)
 }
 
+func TestConnQueryFetchBytesLifetime(t *testing.T) {
+	config, err := fbx.ParseConfig(os.Getenv("FBX_TEST_DATABASE"))
+	require.NoError(t, err)
+	config.FetchBatchSize = 1
+	db := stdlib.OpenDB(*config)
+	db.SetMaxOpenConns(1)
+	defer closeDB(t, db)
+
+	for _, charset := range []string{"UTF8", "OCTETS"} {
+		t.Run(charset, func(t *testing.T) {
+			rows, err := db.Query(`with recursive series(n) as (
+				select 1 from rdb$database union all select n+1 from series where n < 4
+			) select n, cast(case n when 1 then 'first' when 2 then null when 3 then '' else 'last' end
+				as varchar(8) character set ` + charset + `) from series order by n`)
+			require.NoError(t, err)
+			defer closeResource(t, rows)
+
+			var saved [][]byte
+			for rows.Next() {
+				var n int
+				var value []byte
+				require.NoError(t, rows.Scan(&n, &value))
+				require.Equal(t, len(saved)+1, n)
+				saved = append(saved, value)
+			}
+			require.NoError(t, rows.Err())
+			want := [][]byte{[]byte("first"), nil, {}, []byte("last")}
+			require.Equal(t, want, saved)
+
+			var value string
+			require.NoError(t, db.QueryRow("select 'other' from rdb$database").Scan(&value))
+			require.Equal(t, "other", value)
+			require.Equal(t, want, saved)
+		})
+	}
+}
+
 func TestConnQueryScanArray(t *testing.T) {
 	testWithAllQueryExecModes(t, func(t *testing.T, db *sql.DB) {
 		_, err := db.Exec("recreate table scan_array_test (id integer primary key, array bigint[3])")

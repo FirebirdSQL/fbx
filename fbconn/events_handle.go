@@ -40,7 +40,7 @@ func newEventHandle(eventName string, handler EventHandler, encoding *fbproto.En
 		return nil, errors.New("encoding must not be nil")
 	}
 
-	encodedName, err := encoding.Encoder.String(eventName)
+	encodedName, err := encoding.EncodeString(eventName)
 	if err != nil {
 		return nil, err
 	}
