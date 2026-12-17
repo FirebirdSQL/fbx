@@ -168,10 +168,7 @@ func TestExecBatchRowsCanceledWhileReleasingCommittedBatch(t *testing.T) {
 	table := fmt.Sprintf("fbx_batch_rls_%x", time.Now().UnixNano())
 	_, err := observer.Exec(ctx, "create table "+table+" (id integer primary key, v integer)")
 	require.NoError(t, err)
-	defer func() {
-		_, err := observer.Exec(ctx, "drop table "+table)
-		require.NoError(t, err)
-	}()
+	defer dropTestTable(t, observer, table)
 	_, err = observer.Exec(ctx, "insert into "+table+" select 1, 0 from rdb$database union all select 2, 0 from rdb$database")
 	require.NoError(t, err)
 
@@ -226,10 +223,7 @@ func createBatchInsertTestTable(t *testing.T, observer *Conn) string {
 	table := fmt.Sprintf("FBX_BI_%X", time.Now().UnixNano())
 	_, err := observer.Exec(t.Context(), "create table "+table+" (id integer)")
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		_, err := observer.Exec(context.Background(), "drop table "+table)
-		require.NoError(t, err)
-	})
+	t.Cleanup(func() { dropTestTable(t, observer, table) })
 	return table
 }
 
@@ -552,16 +546,18 @@ func TestPrepareBatchConnectionScopeClosesMetadataTransaction(t *testing.T) {
 	require.Equal(t, 2, count)
 }
 
+var prepareBatchRejectionCases = []struct {
+	name          string
+	sql           string
+	serverRejects bool
+}{
+	{name: "server rejects SQL", sql: "invalid batch SQL", serverRejects: true},
+	{name: "driver rejects statement", sql: "select cast(? as integer) from rdb$database"},
+}
+
 func TestPrepareBatchRejectClosesMetadataTransaction(t *testing.T) {
 	config := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
-	for _, tc := range []struct {
-		name     string
-		sql      string
-		prepared bool
-	}{
-		{name: "server rejects SQL", sql: "invalid batch SQL"},
-		{name: "driver rejects statement", sql: "select cast(? as integer) from rdb$database", prepared: true},
-	} {
+	for _, tc := range prepareBatchRejectionCases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			conn := mustConnect(t, config)
@@ -578,17 +574,17 @@ func TestPrepareBatchRejectClosesMetadataTransaction(t *testing.T) {
 			require.ErrorIs(t, prepareCtx.Err(), context.Canceled)
 			require.Nil(t, batch)
 			require.False(t, conn.fbConn.ActiveTx())
-			if tc.prepared {
+			if tc.serverRejects {
+				var serverErr *fbconn.FbError
+				require.ErrorAs(t, err, &serverErr)
+				require.NotErrorIs(t, err, context.Canceled)
+				require.NoError(t, conn.Ping(ctx))
+			} else {
 				require.ErrorContains(t, err, "batch supports only insert, update, and delete statements without result sets")
 				require.ErrorIs(t, err, context.Canceled)
 				require.False(t, fbconn.SafeToRetry(err))
 				require.NotContains(t, trace.String(), "C\tFreeStatement\n")
 				require.True(t, conn.IsClosed())
-			} else {
-				var serverErr *fbconn.FbError
-				require.ErrorAs(t, err, &serverErr)
-				require.NotErrorIs(t, err, context.Canceled)
-				require.NoError(t, conn.Ping(ctx))
 			}
 		})
 	}
@@ -604,20 +600,10 @@ func TestTxPrepareBatchCanceledWhileFreeingRejectedStatement(t *testing.T) {
 	table := fmt.Sprintf("FBX_PB_PREP_%X", time.Now().UnixNano())
 	_, err := observer.Exec(ctx, "create table "+table+" (id integer primary key)")
 	require.NoError(t, err)
-	defer func() {
-		_, err := observer.Exec(ctx, "drop table "+table)
-		require.NoError(t, err)
-	}()
+	defer dropTestTable(t, observer, table)
 	insert := "insert into " + table + " (id) values (?)"
 
-	for id, tc := range []struct {
-		name        string
-		sql         string
-		syntaxError bool
-	}{
-		{name: "driver rejects statement", sql: "select cast(? as integer) from rdb$database"},
-		{name: "server rejects SQL", sql: "invalid batch SQL", syntaxError: true},
-	} {
+	for id, tc := range prepareBatchRejectionCases {
 		t.Run(tc.name, func(t *testing.T) {
 			conn, wire := connectWithPartialStatementWrite(t, config)
 			defer func() { _ = conn.Close(ctx) }()
@@ -645,7 +631,7 @@ func TestTxPrepareBatchCanceledWhileFreeingRejectedStatement(t *testing.T) {
 			require.NotNil(t, guard)
 			require.True(t, guard.Stop(), "PrepareBatch kept waiting for FreeStatement after cancellation")
 			require.Nil(t, batch)
-			if tc.syntaxError {
+			if tc.serverRejects {
 				var serverErr *fbconn.FbError
 				require.ErrorAs(t, err, &serverErr)
 				require.Equal(t, "42000", serverErr.SQLState())
