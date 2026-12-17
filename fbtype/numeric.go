@@ -121,16 +121,12 @@ func (n Numeric) Int64Value() (Int8, error) {
 // String returns the decimal representation of n, an empty string for SQL NULL,
 // or a diagnostic string when n cannot represent a Firebird NUMERIC value.
 func (n Numeric) String() string {
-	if !n.Valid {
-		return ""
-	}
-
-	buf, err := encodeNumericText(n)
+	s, err := encodeNumericString(n)
 	if err != nil {
 		return fmt.Sprintf("<invalid Numeric: %v>", err)
 	}
 
-	return string(buf)
+	return s
 }
 
 // ScanScientific parses src as a decimal number, including scientific notation.
@@ -260,11 +256,11 @@ func (n Numeric) Value() (driver.Value, error) {
 		return nil, nil
 	}
 
-	buf, err := encodeNumericText(n)
+	s, err := encodeNumericString(n)
 	if err != nil {
 		return nil, err
 	}
-	return string(buf), nil
+	return s, nil
 }
 
 // MarshalJSON encodes n as a JSON number or null.
