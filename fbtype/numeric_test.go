@@ -721,6 +721,11 @@ func TestNumericScanScientificExact(t *testing.T) {
 			want: "1234567890123456789",
 		},
 		{
+			name: "minimum int64 with exponent 19",
+			src:  strconv.FormatInt(math.MinInt64, 10) + "e19",
+			want: "-9223372036854775808" + strings.Repeat("0", 19),
+		},
+		{
 			name: "large negative exponent",
 			src:  "1.234567890123456789e-3",
 			want: "0.001234567890123456789",
@@ -729,6 +734,11 @@ func TestNumericScanScientificExact(t *testing.T) {
 			name: "negative fraction without leading fractional zeros",
 			src:  "-1234e-4",
 			want: "-0.1234",
+		},
+		{
+			name: "negative unit at maximum scale",
+			src:  "-1e-38",
+			want: "-0." + strings.Repeat("0", 37) + "1",
 		},
 		{
 			name: "fraction with one leading zero at maximum scale",
@@ -783,6 +793,10 @@ func TestNumericScanScientificExact(t *testing.T) {
 			require.NoError(t, got.ScanScientific(tt.src))
 			require.True(t, got.Valid)
 			assert.Equal(t, tt.want, got.String())
+
+			jsonBytes, err := got.MarshalJSON()
+			require.NoError(t, err)
+			assert.Equal(t, []byte(tt.want), jsonBytes)
 		})
 	}
 }
@@ -795,6 +809,7 @@ func TestParseNumericRejectsUnsupportedExponent(t *testing.T) {
 		"1e-39",
 		"1e-2147483648",
 		"1e2147483647",
+		strconv.FormatInt(math.MinInt64, 10) + "e20",
 		"2e38",
 		"1e9223372036854775807",
 		"1e9223372036854775808",
@@ -830,6 +845,10 @@ func TestParseNumericCombinesExponentsBeforeValidation(t *testing.T) {
 			n, err := fbtype.ParseNumeric(tt.src)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, n.String())
+
+			jsonBytes, err := n.MarshalJSON()
+			require.NoError(t, err)
+			assert.Equal(t, []byte(tt.want), jsonBytes)
 		})
 	}
 }

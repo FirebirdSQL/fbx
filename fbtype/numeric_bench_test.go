@@ -24,7 +24,8 @@ var numericBenchmarkCases = []struct {
 	{name: "FractionBelowOne", Int: big.NewInt(75), exp: -3},
 	{name: "ManyLeadingZeros", Int: big.NewInt(-1234), exp: -38},
 	{name: "FractionWithTrailingZeros", Int: big.NewInt(123400), exp: -4},
-	{name: "ScaledInt128", Int: int128Min, exp: -38},
+	{name: "ScaledInt128", Int: new(big.Int).Set(int128Min), exp: -38},
+	{name: "LargeScaleWithTrailingZeros", Int: big.NewInt(-100000000), exp: -46},
 }
 
 func BenchmarkNumberTextBytes(b *testing.B) {
@@ -51,6 +52,19 @@ func BenchmarkEncodeNumericText(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+func BenchmarkEncodeNumericString(b *testing.B) {
+	for _, tc := range numericBenchmarkCases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+
+			n := Numeric{Int: tc.Int, Exp: tc.exp, Valid: true}
+			for b.Loop() {
+				_ = n.String()
 			}
 		})
 	}
