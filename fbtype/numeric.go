@@ -746,12 +746,12 @@ func (p scanPlanBinaryNumericToTextScanner) Scan(src []byte, dst any) error {
 		return err
 	}
 
-	sbuf, err := encodeNumericText(n)
+	s, err := encodeNumericString(n)
 	if err != nil {
 		return err
 	}
 
-	return scanner.ScanText(Text{String: string(sbuf), Valid: true})
+	return scanner.ScanText(Text{String: s, Valid: true})
 }
 
 type scanPlanBinaryNumericToString struct {
@@ -789,16 +789,7 @@ func (c NumericCodec) DecodeDatabaseSQLValue(m *Map, typeMetadata TypeMetadata, 
 		return nil, err
 	}
 
-	if !n.Valid {
-		return nil, nil
-	}
-
-	buf, err := encodeNumericText(n)
-	if err != nil {
-		return nil, err
-	}
-
-	return string(buf), nil
+	return n.Value()
 }
 
 // DecodeValue decodes src into the default Go value for Firebird NUMERIC and DECIMAL.
