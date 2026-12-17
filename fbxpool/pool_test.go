@@ -1326,6 +1326,73 @@ type replyWriter func([]byte) (int, error)
 
 func (w replyWriter) Write(p []byte) (int, error) { return w(p) }
 
+type failDeadlineResetConn struct {
+	net.Conn
+	deadlineSet chan struct{}
+}
+
+func (c *failDeadlineResetConn) SetDeadline(d time.Time) error {
+	if c.deadlineSet != nil {
+		if d.IsZero() {
+			c.deadlineSet = nil
+			return errors.New("reset deadline failed")
+		}
+		defer close(c.deadlineSet)
+	}
+	return c.Conn.SetDeadline(d)
+}
+
+func TestPoolReplacesConnAfterCommitDeadlineResetFailure(t *testing.T) {
+	dsn := os.Getenv("FBX_TEST_DATABASE")
+	if dsn == "" {
+		t.Skip("FBX_TEST_DATABASE is not configured")
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
+	defer stop()
+	cfg, err := fbxpool.ParseConfig(dsn)
+	require.NoError(t, err)
+	cfg.MaxConns = 1
+	dial := cfg.ConnConfig.DialFunc
+	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &failDeadlineResetConn{Conn: conn}, nil
+	}
+	pool, err := fbxpool.NewWithConfig(ctx, cfg)
+	require.NoError(t, err)
+	defer pool.Close()
+
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	old := tx.Conn().FbConn()
+	deadlineSet := make(chan struct{})
+	old.Conn().(*failDeadlineResetConn).deadlineSet = deadlineSet
+
+	commitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	old.Client().Trace(replyWriter(func(p []byte) (int, error) {
+		if bytes.HasPrefix(p, []byte("S\tResponse failure=false")) {
+			cancel()
+			select {
+			case <-deadlineSet:
+			case <-ctx.Done():
+				t.Error("watcher did not set a deadline")
+			}
+		}
+		return len(p), nil
+	}), fbproto.TracerOptions{SuppressTimestamps: true})
+	require.NoError(t, tx.Commit(commitCtx))
+	require.True(t, old.IsClosed())
+
+	next, err := pool.Acquire(ctx)
+	require.NoError(t, err)
+	defer next.Release()
+	require.NotSame(t, old, next.Conn().FbConn())
+	require.NoError(t, next.Ping(ctx))
+}
+
 func TestPoolReplacesCanceledTxBeforeOldReply(t *testing.T) {
 	dsn := os.Getenv("FBX_TEST_DATABASE")
 	if dsn == "" {
