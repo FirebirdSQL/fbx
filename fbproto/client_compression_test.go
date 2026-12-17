@@ -489,7 +489,7 @@ func TestCloseCompressionWaitsForActiveCompressedWrite(t *testing.T) {
 }
 
 func TestCloseCompressionDuringWriteCompletesSourceBuffer(t *testing.T) {
-	payload := bytes.Repeat([]byte("payload chunk "), 512)
+	payload := bytes.Repeat([]byte("payload chunk "), 65536)
 	var wire bytes.Buffer
 	transport := newArmableBlockingWriter(&wire)
 	client := NewClient(nil, transport, nil)
