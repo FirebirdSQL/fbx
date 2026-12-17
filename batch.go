@@ -17,6 +17,10 @@ import (
 // Exec uses the default [BatchOptions]. All encoded rows must fit in the server
 // batch buffer; executions are not split into chunks. BLOB and ARRAY parameters
 // are not supported. Use [PreparedBatch] for configurable, reusable batches.
+//
+// In autocommit mode, [Conn.Exec] can return a cleanup error after committing
+// the batch. With [Tx.Exec], a cleanup failure that closes the connection
+// also prevents further use of the transaction.
 type BatchRows [][]any
 
 func (c *Conn) execBatchRows(ctx context.Context, tx *dbTx, sql string, mode QueryExecMode, rows BatchRows) (status fbconn.QueryStatus, err error) {

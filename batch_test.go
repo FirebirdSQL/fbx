@@ -549,16 +549,13 @@ func TestPrepareBatchWithOptionsBufferBytesOverflow(t *testing.T) {
 			table := fmt.Sprintf("fbx_batch_overflow_%x", time.Now().UnixNano())
 			_, err := inspect.Exec(ctx, "create table "+table+" (id integer primary key, note varchar(512))")
 			require.NoError(t, err)
-			defer func() {
-				_, err := inspect.Exec(ctx, "drop table "+table)
-				require.NoError(t, err)
-			}()
+			defer mustExec(t, inspect, "drop table "+table)
 
 			conn := mustConnect(t, cfg)
 			defer closeConn(t, conn)
 			pb, err := conn.PrepareBatchWithOptions(ctx, "insert into "+table+" (id, note) values (?, ?)", fbx.BatchOptions{BufferBytes: 4096})
 			require.NoError(t, err)
-			defer func() { require.NoError(t, pb.Close(ctx)) }()
+			defer func() { require.NoError(t, pb.Close(context.Background())) }()
 
 			require.NoError(t, pb.Add(0, "already flushed"))
 			require.NoError(t, pb.Flush(ctx))
@@ -1223,10 +1220,9 @@ func TestPreparedBatchCanceledWhileLockedWithCancelRequest(t *testing.T) {
 	_, err := locker.Exec(ctx, "recreate table "+table+" (id integer primary key, v integer)")
 	require.NoError(t, err)
 	defer func() {
-		require.NoError(t, conn.Close(ctx))
-		require.NoError(t, locker.DeallocateAll(ctx))
-		_, err := locker.Exec(ctx, "drop table "+table)
-		require.NoError(t, err)
+		closeConn(t, conn)
+		require.NoError(t, locker.DeallocateAll(context.Background()))
+		mustExec(t, locker, "drop table "+table)
 	}()
 	for _, id := range []int{1, 2} {
 		_, err = locker.Exec(ctx, "insert into "+table+" values (?, 0)", id)
@@ -1234,12 +1230,12 @@ func TestPreparedBatchCanceledWhileLockedWithCancelRequest(t *testing.T) {
 	}
 	tx, err := locker.Begin(ctx)
 	require.NoError(t, err)
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer func() { _ = tx.Rollback(context.Background()) }()
 	_, err = tx.Exec(ctx, "update "+table+" set v = 99 where id = 2")
 	require.NoError(t, err)
 	pb, err := conn.PrepareBatch(ctx, "update "+table+" set v = ? where id = ?")
 	require.NoError(t, err)
-	defer func() { _ = pb.Close(ctx) }()
+	defer func() { _ = pb.Close(context.Background()) }()
 	require.NoError(t, pb.Add(10, 1))
 	require.NoError(t, pb.Add(20, 2))
 	requestCtx, cancelRequest := context.WithTimeout(ctx, 300*time.Millisecond)

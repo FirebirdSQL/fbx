@@ -15,6 +15,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func dropTestTable(t testing.TB, conn *Conn, table string) {
+	t.Helper()
+	// The operation under test may have timed out and closed its connection.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if conn.IsClosed() {
+		fresh, err := ConnectConfig(ctx, conn.Config())
+		require.NoError(t, err)
+		defer func() { _ = fresh.Close(ctx) }()
+		conn = fresh
+	}
+	_, err := conn.Exec(ctx, "drop table "+table)
+	assert.NoError(t, err)
+}
+
 // Fail the next protocol operation after a successful implicit commit. The
 // failure happens before cleanup can send anything, but the INSERT is committed.
 type cleanupFailureHandler struct {
@@ -71,10 +86,7 @@ func testCommittedOperationCleanup(t *testing.T, query bool) {
 	table := fmt.Sprintf("fbx_rev_%d", time.Now().UnixNano()%1000000000000)
 	_, err = admin.Exec(ctx, "create table "+table+" (id integer)")
 	require.NoError(t, err)
-	defer func() {
-		_, dropErr := admin.Exec(ctx, "drop table "+table)
-		assert.NoError(t, dropErr)
-	}()
+	defer dropTestTable(t, admin, table)
 	var handler *cleanupFailureHandler
 	config.BuildContextWatcherHandler = func(conn *fbconn.FbConn) ctxwatch.Handler {
 		handler = &cleanupFailureHandler{
@@ -124,10 +136,7 @@ func TestCanceledRowsCloseDoesNotCommitReturningInsert(t *testing.T) {
 	table := fmt.Sprintf("FBX_CANCEL_%x", time.Now().UnixNano())
 	_, err := observer.Exec(ctx, "create table "+table+" (id integer primary key)")
 	require.NoError(t, err)
-	defer func() {
-		_, err := observer.Exec(ctx, "drop table "+table)
-		assert.NoError(t, err)
-	}()
+	defer dropTestTable(t, observer, table)
 
 	// Let Close finish receiving the affected-row count even after cancel.
 	// This exercises cancellation at the subsequent implicit commit.
@@ -174,10 +183,7 @@ func TestBeginFuncCanceledCommitDoesNotAuthorizeCallbackRetry(t *testing.T) {
 	table := fmt.Sprintf("fbx_rev_%d", time.Now().UnixNano()%1000000000000)
 	_, err = conn.Exec(ctx, "create table "+table+" (id integer)")
 	require.NoError(t, err)
-	defer func() {
-		_, dropErr := conn.Exec(ctx, "drop table "+table)
-		assert.NoError(t, dropErr)
-	}()
+	defer dropTestTable(t, conn, table)
 	callCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	err = BeginFunc(callCtx, conn, func(tx Tx) error {
@@ -274,10 +280,7 @@ func TestExecCanceledWhileFreeingTemporaryStatement(t *testing.T) {
 	table := fmt.Sprintf("FBX_DROP_%x", time.Now().UnixNano())
 	_, err := observer.Exec(ctx, "create table "+table+" (id integer primary key)")
 	require.NoError(t, err)
-	defer func() {
-		_, err := observer.Exec(ctx, "drop table "+table)
-		assert.NoError(t, err)
-	}()
+	defer dropTestTable(t, observer, table)
 	insert := "insert into " + table + " (id) values (?)"
 
 	for _, tc := range []struct {
