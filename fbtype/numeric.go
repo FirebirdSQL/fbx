@@ -314,7 +314,7 @@ func (n Numeric) numberTextBytes() []byte {
 		return []byte("0")
 	}
 
-	exponent := int64(n.Exp)
+	exponent := int(n.Exp)
 	sign := n.Int.Sign()
 
 	if sign == 0 {
@@ -322,53 +322,63 @@ func (n Numeric) numberTextBytes() []byte {
 			return []byte("0")
 		}
 
-		buf := bytes.Repeat([]byte{'0'}, int(-exponent+2))
+		scale := -exponent
+		buf := bytes.Repeat([]byte{'0'}, scale+2)
 		buf[1] = '.'
 		return buf
 	}
+
 	signLen := max(-sign, 0)
 	maxDigitCount := (n.Int.BitLen() + 2) / 3
+	var capacity int
 	if exponent >= 0 {
-		buf := bigIntTextBytes(n.Int, signLen+maxDigitCount+int(exponent))
-		for range exponent {
+		capacity = maxDigitCount + exponent
+	} else {
+		scale := -exponent
+		capacity = max(maxDigitCount+1, scale+2)
+	}
+	return n.formatNumber(make([]byte, 0, signLen+capacity))
+}
+
+func (n Numeric) formatNumber(buf []byte) []byte {
+	if n.Int.IsInt64() {
+		buf = strconv.AppendInt(buf, n.Int.Int64(), 10)
+	} else {
+		buf = n.Int.Append(buf, 10)
+	}
+
+	if n.Exp >= 0 {
+		for range n.Exp {
 			buf = append(buf, '0')
 		}
 		return buf
 	}
 
-	scale := -exponent
-	capacity := signLen + max(maxDigitCount+1, int(scale+2))
-	buf := bigIntTextBytes(n.Int, capacity)
-
-	digitCount := int64(len(buf) - signLen)
+	scale := -int(n.Exp)
+	signLen := max(-n.Int.Sign(), 0)
+	digitCount := len(buf) - signLen
 	if digitCount > scale {
-		pointIndex := len(buf) - int(scale)
+		pointIndex := len(buf) - scale
 		buf = append(buf, 0)
 		copy(buf[pointIndex+1:], buf[pointIndex:])
 		buf[pointIndex] = '.'
 		return buf
 	}
 
-	digitsWithoutSign := buf[signLen:]
-	buf = buf[:signLen+2+int(scale)]
-	digitsStartIndex := signLen + 2 + int(scale-digitCount)
-	copy(buf[digitsStartIndex:], digitsWithoutSign)
+	size := signLen + 2 + scale
+	if size > cap(buf) {
+		buf = append(buf, make([]byte, size-len(buf))...)
+	} else {
+		buf = buf[:size]
+	}
+	digitsStartIndex := size - digitCount
+	copy(buf[digitsStartIndex:], buf[signLen:])
 	buf[signLen] = '0'
 	buf[signLen+1] = '.'
 	for i := signLen + 2; i < digitsStartIndex; i++ {
 		buf[i] = '0'
 	}
 	return buf
-}
-
-func bigIntTextBytes(n *big.Int, capacity int) []byte {
-	buf := make([]byte, 0, capacity)
-
-	if n.IsInt64() {
-		return strconv.AppendInt(buf, n.Int64(), 10)
-	}
-
-	return n.Append(buf, 10)
 }
 
 // NumericCodec encodes and decodes Firebird NUMERIC and DECIMAL values.
