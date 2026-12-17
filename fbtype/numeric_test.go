@@ -741,6 +741,16 @@ func TestNumericScanScientificExact(t *testing.T) {
 			want: "-0." + strings.Repeat("0", 37) + "10",
 		},
 		{
+			name: "large scale with trailing zeros",
+			src:  "-1.00000000e-38",
+			want: "-0." + strings.Repeat("0", 37) + "100000000",
+		},
+		{
+			name: "large coefficient with trailing zeros",
+			src:  "1." + strings.Repeat("0", 48) + "e38",
+			want: "1" + strings.Repeat("0", 38) + ".0000000000",
+		},
+		{
 			name: "trailing zeros preserved",
 			src:  "1.2300e2",
 			want: "123.00",

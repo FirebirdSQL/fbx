@@ -310,34 +310,40 @@ func (n Numeric) numberTextBytes() []byte {
 		return []byte("0")
 	}
 
-	exponent := int(n.Exp)
-	sign := n.Int.Sign()
-
-	if sign == 0 {
-		if exponent >= 0 {
+	if n.Int.Sign() == 0 {
+		if n.Exp >= 0 {
 			return []byte("0")
 		}
 
-		scale := -exponent
+		scale := -int(n.Exp)
 		buf := bytes.Repeat([]byte{'0'}, scale+2)
 		buf[1] = '.'
 		return buf
 	}
 
-	signLen := max(-sign, 0)
-	maxDigitCount := (n.Int.BitLen() + 2) / 3
-	var capacity int
-	if exponent >= 0 {
-		capacity = maxDigitCount + exponent
-	} else {
-		scale := -exponent
-		capacity = max(maxDigitCount+1, scale+2)
-	}
-	return n.formatNumber(make([]byte, 0, signLen+capacity))
+	return n.formatNumber(nil)
 }
 
 func (n Numeric) formatNumber(buf []byte) []byte {
-	if n.Int.IsInt64() {
+	signLen := max(-n.Int.Sign(), 0)
+	isInt64 := n.Int.IsInt64()
+
+	// A validated int64 coefficient at a standard scale fits in 41 bytes.
+	if cap(buf) < 41 || !isInt64 || n.Exp < -maxNumericScale {
+		maxDigitCount := (n.Int.BitLen() + 2) / 3
+		var capacity int
+		if n.Exp >= 0 {
+			capacity = signLen + maxDigitCount + int(n.Exp)
+		} else {
+			scale := -int(n.Exp)
+			capacity = signLen + max(maxDigitCount+1, scale+2)
+		}
+		if capacity > cap(buf) {
+			buf = make([]byte, 0, capacity)
+		}
+	}
+
+	if isInt64 {
 		buf = strconv.AppendInt(buf, n.Int.Int64(), 10)
 	} else {
 		buf = n.Int.Append(buf, 10)
@@ -351,7 +357,6 @@ func (n Numeric) formatNumber(buf []byte) []byte {
 	}
 
 	scale := -int(n.Exp)
-	signLen := max(-n.Int.Sign(), 0)
 	digitCount := len(buf) - signLen
 	if digitCount > scale {
 		pointIndex := len(buf) - scale
@@ -362,11 +367,7 @@ func (n Numeric) formatNumber(buf []byte) []byte {
 	}
 
 	size := signLen + 2 + scale
-	if size > cap(buf) {
-		buf = append(buf, make([]byte, size-len(buf))...)
-	} else {
-		buf = buf[:size]
-	}
+	buf = buf[:size]
 	digitsStartIndex := size - digitCount
 	copy(buf[digitsStartIndex:], buf[signLen:])
 	buf[signLen] = '0'
@@ -533,8 +534,8 @@ func encodeNumericString(n Numeric) (string, error) {
 		return "0", nil
 	}
 
-	// A signed INT128 with a decimal point fits in 41 bytes.
-	var buf [41]byte
+	// Allow for 41 bytes of signed INT128 text plus the digit estimate's margin.
+	var buf [48]byte
 	return string(n.formatNumber(buf[:0])), nil
 }
 
