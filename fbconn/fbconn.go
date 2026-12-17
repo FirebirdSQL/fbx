@@ -236,6 +236,9 @@ func ConnectConfig(ctx context.Context, config *Config) (*FbConn, error) {
 			_ = fbConn.conn.Close()
 			return nil, &ConnectError{Config: config, err: fmt.Errorf("AfterConnect error: %w", err)}
 		}
+		if fbConn.IsClosed() {
+			return nil, &ConnectError{Config: config, err: fbConn.closedError()}
+		}
 	}
 
 	return fbConn, nil
@@ -272,6 +275,11 @@ func connectConfig(ctx context.Context, config *Config, target connectTarget) (*
 	if len(errs) > 0 {
 		allErrors = append(allErrors, errs...)
 		return nil, &ConnectError{Config: config, err: errors.Join(allErrors...)}
+	}
+	// Check the selected connection after Unwatch and validation. Reporting a
+	// late close as a failed attempt could repeat op_create on another host.
+	if fbConn.IsClosed() {
+		return nil, &ConnectError{Config: config, err: fbConn.closedError()}
 	}
 
 	return fbConn, nil
@@ -715,12 +723,10 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 		return nil, newPerDialConnectError("dial error", err)
 	}
 
-	fbConn.contextHandler = config.BuildContextWatcherHandler(fbConn)
-	fbConn.contextWatcher = ctxwatch.NewContextWatcher(fbConn.contextHandler)
+	fbConn.status = connStatusConnecting
+	fbConn.initContextWatcher()
 	fbConn.contextWatcher.Watch(ctx)
 	defer fbConn.contextWatcher.Unwatch()
-
-	fbConn.status = connStatusConnecting
 
 	fbConn.Encoding, err = fbproto.NewEncoding(config.Encoding)
 	if err != nil {
@@ -882,7 +888,7 @@ connectLoop:
 			_ = fbConn.conn.Close()
 			return nil, newPerDialConnectError("opServiceAttach failed", err)
 		}
-		fbConn.status = connStatusIdle
+		fbConn.markAttached()
 		return fbConn, nil
 	}
 
@@ -970,22 +976,20 @@ connectLoop:
 		_ = fbConn.conn.Close()
 		return nil, newPerDialConnectError(attachAction+" failed", err)
 	}
-
-	fbConn.status = connStatusIdle
-
-	err = fbConn.getDatabaseInfo(ctx, []byte{
-		fbproto.Isc_info_firebird_version,
-		fbproto.Isc_info_attachment_id,
-		fbproto.Isc_info_end,
-	}, fbConn.parseDatabaseInfo)
-
-	if err != nil {
-		_ = fbConn.conn.Close()
-		return nil, newPerDialConnectError("error while trying to get database info", err)
+	if fbConn.markAttached() {
+		err = fbConn.getDatabaseInfo(ctx, []byte{
+			fbproto.Isc_info_firebird_version,
+			fbproto.Isc_info_attachment_id,
+			fbproto.Isc_info_end,
+		}, fbConn.parseDatabaseInfo)
+		if err != nil {
+			_ = fbConn.conn.Close()
+			return nil, newPerDialConnectError("error while trying to get database info", err)
+		}
 	}
 
-	if config.ValidateConnect != nil {
-		fbConn.contextWatcher.Unwatch()
+	fbConn.contextWatcher.Unwatch()
+	if config.ValidateConnect != nil && !fbConn.IsClosed() {
 		err = config.ValidateConnect(ctx, fbConn)
 		if err != nil {
 			if _, ok := err.(*NotPreferredError); !ignoreNotPreferredErr || !ok {
@@ -2422,7 +2426,7 @@ type ResultReader struct {
 
 	fieldDescriptions []FieldDescription
 	rowValues         [][]byte
-	bufferedRows      []bufferedRow
+	bufferedRowCount  int
 	bufferedCols      []bufferedCol
 	bufferedArena     []byte
 	bufferedNext      int
@@ -2449,10 +2453,6 @@ type ResultReader struct {
 }
 
 const bufferedColNullLength = -1
-
-type bufferedRow struct {
-	colStart int
-}
 
 type bufferedCol struct {
 	start  int
@@ -2716,7 +2716,7 @@ func (rr *ResultReader) finishDeferredExecute(stopOnCancel bool) error {
 }
 
 func (rr *ResultReader) popBufferedRow() bool {
-	if rr.bufferedNext >= len(rr.bufferedRows) {
+	if rr.bufferedNext >= rr.bufferedRowCount {
 		return false
 	}
 
@@ -2727,8 +2727,9 @@ func (rr *ResultReader) popBufferedRow() bool {
 		rr.rowValues = rr.rowValues[:colCount]
 	}
 
-	row := rr.bufferedRows[rr.bufferedNext]
-	cols := rr.bufferedCols[row.colStart : row.colStart+colCount]
+	// Each row has the same number of columns, so its offset is implicit.
+	start := rr.bufferedNext * colCount
+	cols := rr.bufferedCols[start : start+colCount]
 	for i := 0; i < colCount; i++ {
 		col := cols[i]
 		if col.length == bufferedColNullLength {
@@ -2745,10 +2746,33 @@ func (rr *ResultReader) popBufferedRow() bool {
 	}
 
 	rr.bufferedNext++
-	if rr.bufferedNext == len(rr.bufferedRows) {
+	if rr.bufferedNext == rr.bufferedRowCount {
 		rr.clearBufferedFetch()
 	}
 	return true
+}
+
+func (rr *ResultReader) receiveFetchRow() ([][]byte, bool) {
+	row, msg, err := rr.fbConn.client.ReceiveRowValues(rr.statementDescription.StatementInfo.FieldDescriptors)
+	if err == nil {
+		err = rr.fbConn.handleServerMessage(msg)
+	}
+	if err != nil {
+		rr.fbConn.asyncCloseAfterRead(rr.ctx, err)
+		rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(rr.ctx, err))
+		return nil, false
+	}
+	switch m := msg.(type) {
+	case *fbproto.OpFetchResponse:
+		rr.fetchResp = m
+	case *fbproto.ErrorResponse:
+		rr.concludeCommand(QueryStatus{}, ErrorResponseToFbError(m))
+		return nil, false
+	default:
+		panic(fmt.Sprintf("wrong response message type %T instead expected OpFetchResponse or ErrorResponse", m))
+	}
+	rr.rowsFetched++
+	return row, true
 }
 
 func (rr *ResultReader) bufferCurrentFetchRows() bool {
@@ -2761,36 +2785,26 @@ func (rr *ResultReader) bufferCurrentFetchRows() bool {
 		id       int64
 	}
 	var arrays []pendingArray
+	colCount := len(rr.fieldDescriptions)
 	for rr.fetchResp.MoreRows() {
-		row, msg, err := rr.fbConn.receiveSQLData(rr.statementDescription.StatementInfo.FieldDescriptors)
-		if err != nil {
-			rr.fbConn.asyncCloseAfterRead(rr.ctx, err)
-			rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(rr.ctx, err))
+		row, ok := rr.receiveFetchRow()
+		if !ok {
 			return false
 		}
-		switch m := msg.(type) {
-		case *fbproto.OpFetchResponse:
-			rr.fetchResp = m
-		case *fbproto.ErrorResponse:
-			rr.concludeCommand(QueryStatus{}, ErrorResponseToFbError(m))
-			return false
-		default:
-			panic(fmt.Sprintf("wrong response message type %T instead expected OpFetchResponse or ErrorResponse", m))
-		}
-
-		rr.rowsFetched++
-		rr.bufferedRows = append(rr.bufferedRows, bufferedRow{colStart: len(rr.bufferedCols)})
+		rr.bufferedRowCount++
+		rowStart := len(rr.bufferedCols)
+		rr.bufferedCols = slices.Grow(rr.bufferedCols, colCount)[:rowStart+colCount]
 		for i := range rr.fieldDescriptions {
-			value := row.RowData[i]
+			value := row[i]
 			field := &rr.fieldDescriptions[i]
 			if IsArrayType(field.Type) {
 				if len(value) > 0 {
 					id := int64(binary.BigEndian.Uint64(value))
-					arrays = append(arrays, pendingArray{len(rr.bufferedCols), field.ArrayData, id})
+					arrays = append(arrays, pendingArray{rowStart + i, field.ArrayData, id})
 				}
 				value = nil
 			}
-			rr.bufferedCols = append(rr.bufferedCols, rr.storeValue(value))
+			rr.bufferedCols[rowStart+i] = rr.storeValue(value)
 		}
 	}
 	rr.eoc = rr.fetchResp.EndOfCursor()
@@ -2807,7 +2821,7 @@ func (rr *ResultReader) bufferCurrentFetchRows() bool {
 }
 
 func (rr *ResultReader) clearBufferedFetch() {
-	rr.bufferedRows = rr.bufferedRows[:0]
+	rr.bufferedRowCount = 0
 	rr.bufferedCols = rr.bufferedCols[:0]
 	rr.bufferedArena = rr.bufferedArena[:0]
 	rr.bufferedNext = 0
@@ -2818,22 +2832,9 @@ func (rr *ResultReader) drainCurrentFetch() {
 		return
 	}
 	for rr.fetchResp.MoreRows() {
-		_, msg, err := rr.fbConn.receiveSQLData(rr.statementDescription.StatementInfo.FieldDescriptors)
-		if err != nil {
-			rr.fbConn.asyncCloseAfterRead(rr.ctx, err)
-			rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(rr.ctx, err))
+		if _, ok := rr.receiveFetchRow(); !ok {
 			return
 		}
-		switch m := msg.(type) {
-		case *fbproto.OpFetchResponse:
-			rr.fetchResp = m
-		case *fbproto.ErrorResponse:
-			rr.concludeCommand(QueryStatus{}, ErrorResponseToFbError(m))
-			return
-		default:
-			panic(fmt.Sprintf("wrong response message type %T instead expected OpFetchResponse or ErrorResponse", m))
-		}
-		rr.rowsFetched++
 	}
 	if rr.fetchResp.EndOfCursor() {
 		rr.eoc = true
@@ -2963,6 +2964,7 @@ func (rr *ResultReader) closeWithoutCommit() (QueryStatus, error) {
 				cleanupWatcher := ctxwatch.NewContextWatcher(&DeadlineContextWatcherHandler{
 					Conn:          rr.fbConn.conn,
 					DeadlineDelay: cleanupGracePeriod,
+					owner:         rr.fbConn,
 				})
 				cleanupWatcher.Watch(rr.ctx)
 				defer cleanupWatcher.Unwatch()
@@ -3029,7 +3031,7 @@ func (rr *ResultReader) concludeCommand(queryStatus QueryStatus, err error) {
 
 	rr.queryStatus = queryStatus
 	rr.rowValues = nil
-	rr.bufferedRows = nil
+	rr.bufferedRowCount = 0
 	rr.bufferedCols = nil
 	rr.bufferedArena = nil
 	rr.commandConcluded = true
@@ -3064,8 +3066,7 @@ func (fbConn *FbConn) CheckConn() error {
 }
 
 // Ping pings the server
-func (fbConn *FbConn) Ping(ctx context.Context) error {
-	var err error
+func (fbConn *FbConn) Ping(ctx context.Context) (err error) {
 	if err = fbConn.lock(); err != nil {
 		return err
 	}
@@ -3082,7 +3083,12 @@ func (fbConn *FbConn) Ping(ctx context.Context) error {
 		default:
 		}
 		fbConn.contextWatcher.Watch(ctx)
-		defer fbConn.contextWatcher.Unwatch()
+		defer func() {
+			fbConn.contextWatcher.Unwatch()
+			if err == nil && fbConn.IsClosed() {
+				err = fbConn.closedError()
+			}
+		}()
 	}
 
 	if err = fbConn.withWriteLockAndFlush(func() error {
@@ -3290,8 +3296,7 @@ func Construct(hc *HijackedConn) (*FbConn, error) {
 		activeStatements:   make(map[*Statement]struct{}),
 	}
 
-	fbConn.contextHandler = hc.Config.BuildContextWatcherHandler(fbConn)
-	fbConn.contextWatcher = ctxwatch.NewContextWatcher(fbConn.contextHandler)
+	fbConn.initContextWatcher()
 
 	fbConn.bgReader = bgreader.New(fbConn.conn)
 	fbConn.bgReaderStarted = make(chan struct{})
@@ -3416,12 +3421,45 @@ func (fbConn *FbConn) startTransactionTPB(ctx context.Context, tpb []byte, locke
 	}
 }
 
+func (fbConn *FbConn) initContextWatcher() {
+	fbConn.contextHandler = fbConn.config.BuildContextWatcherHandler(fbConn)
+	if h, ok := fbConn.contextHandler.(*DeadlineContextWatcherHandler); ok {
+		h.owner = fbConn
+	}
+	fbConn.contextWatcher = ctxwatch.NewContextWatcher(fbConn.contextHandler)
+}
+
+// A successful attach must not reopen a connection closed during the handshake.
+func (fbConn *FbConn) markAttached() bool {
+	fbConn.statusMu.Lock()
+	defer fbConn.statusMu.Unlock()
+	if fbConn.status != connStatusConnecting {
+		return false
+	}
+	fbConn.status = connStatusIdle
+	return true
+}
+
+// Called after Unwatch when the caller needs a usable connection.
+func (fbConn *FbConn) closedError() error {
+	h, _ := fbConn.contextHandler.(*DeadlineContextWatcherHandler)
+	if cancel, ok := fbConn.contextHandler.(*CancelRequestContextWatcherHandler); ok {
+		h = cancel.connectDeadline
+	}
+	if h != nil && h.err != nil {
+		return operationerror.WithRetry(h.err, false)
+	}
+	return ErrConnClosed
+}
+
 // DeadlineContextWatcherHandler handles canceled contexts by setting a deadline on a net.Conn.
 type DeadlineContextWatcherHandler struct {
 	Conn net.Conn
 
 	// DeadlineDelay is the delay to set on the deadline set on net.Conn when the context is canceled.
 	DeadlineDelay time.Duration
+
+	owner *FbConn
 
 	// err is safe to read after ContextWatcher.Unwatch returns.
 	err error
@@ -3439,6 +3477,11 @@ func (h *DeadlineContextWatcherHandler) HandleUnwatchAfterCancel() {
 		h.err = errors.Join(h.err, err)
 		_ = h.Conn.Close()
 	}
+	// Unwatch has waited for HandleCancel. Either deadline failure closed
+	// the socket, even if the operation already received a successful reply.
+	if h.err != nil && h.owner != nil {
+		h.owner.asyncClose()
+	}
 }
 
 // CancelRequestContextWatcherHandler manages cancel state around each watched request and handles canceled contexts by
@@ -3455,6 +3498,7 @@ type CancelRequestContextWatcherHandler struct {
 	// CancelResetTimeout is the timeout for cancel state operations (enable/disable).
 	CancelResetTimeout time.Duration
 
+	connectDeadline                *DeadlineContextWatcherHandler
 	cancelFinishedChan             chan struct{}
 	handleUnwatchAfterCancelCalled func()
 	requestCancelEnabled           atomic.Bool
@@ -3479,6 +3523,13 @@ func (h *CancelRequestContextWatcherHandler) HandleBeforeRequest() error {
 }
 
 func (h *CancelRequestContextWatcherHandler) HandleWatch(context.Context) {
+	// The handshake starts before BuildFrontend and cannot carry op_cancel.
+	// Choose the handler here, before cancellation can race with client setup.
+	if h.Conn != nil && h.Conn.status == connStatusConnecting {
+		h.connectDeadline = &DeadlineContextWatcherHandler{Conn: h.Conn.conn, owner: h.Conn}
+		return
+	}
+	h.connectDeadline = nil
 	if !h.canManageCancelState() {
 		return
 	}
@@ -3493,7 +3544,11 @@ func (h *CancelRequestContextWatcherHandler) HandleWatch(context.Context) {
 	h.requestCancelEnabled.Store(true)
 }
 
-func (h *CancelRequestContextWatcherHandler) HandleCancel(context.Context) {
+func (h *CancelRequestContextWatcherHandler) HandleCancel(ctx context.Context) {
+	if h.connectDeadline != nil {
+		h.connectDeadline.HandleCancel(ctx)
+		return
+	}
 	h.cancelFinishedChan = make(chan struct{})
 	h.handleUnwatchAfterCancelCalled = func() {}
 
@@ -3595,6 +3650,10 @@ func (h *CancelRequestContextWatcherHandler) canManageCancelState() bool {
 }
 
 func (h *CancelRequestContextWatcherHandler) HandleUnwatchAfterCancel() {
+	if h.connectDeadline != nil {
+		h.connectDeadline.HandleUnwatchAfterCancel()
+		return
+	}
 	h.handleUnwatchAfterCancelCalled()
 	<-h.cancelFinishedChan
 

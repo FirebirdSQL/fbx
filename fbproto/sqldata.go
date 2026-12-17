@@ -69,20 +69,26 @@ func (s *rowScratch) take(i int, n int) []byte {
 // ReadRowData - read fields null-bitset and data in 13+ protocol version
 // https://firebirdsql.org/file/documentation/html/en/firebirddocs/wireprotocol/firebird-wire-protocol.html#wireprotocol-row-data-format
 func ReadRowData(x *XDRReader, rowDescriptor []FieldDescriptor, scratch *rowScratch) (*SQLData, error) {
+	values, nulls, err := readRowData(x, rowDescriptor, scratch)
+	if err != nil {
+		return nil, err
+	}
+	return &SQLData{Nulls: &nulls, RowData: values, RowDescriptor: rowDescriptor}, nil
+}
+
+func readRowData(x *XDRReader, rowDescriptor []FieldDescriptor, scratch *rowScratch) ([][]byte, BitSet, error) {
 	var err error
 	count := len(rowDescriptor)
-	l := int(float64(count+7) / 8)
+	l := (count + 7) / 8
 	pad := (4 - l) & 3
 	if scratch == nil {
 		scratch = &rowScratch{}
 	}
 	scratch.reset(count, l+pad)
-	var nullsBitset *BitSet
-	if err = x.ReadBytesInto(scratch.nulls); err == nil {
-		nullsBitset = NewBitSetFromBytes(l, scratch.nulls[:l])
-	} else {
-		return nil, err
+	if err = x.ReadBytesInto(scratch.nulls); err != nil {
+		return nil, BitSet{}, err
 	}
+	nullsBitset := BitSet{bits: scratch.nulls[:l], count: l}
 	for i := 0; i < count; i++ {
 		if nullsBitset.Get(i) {
 			scratch.data[i] = nil
@@ -93,17 +99,17 @@ func ReadRowData(x *XDRReader, rowDescriptor []FieldDescriptor, scratch *rowScra
 				var n int
 				n, err = x.ReadInt32()
 				if err != nil {
-					return nil, err
+					return nil, BitSet{}, err
 				}
 				if n < 0 {
-					return nil, fmt.Errorf("invalid row field length %d for column %d", n, i)
+					return nil, BitSet{}, fmt.Errorf("invalid row field length %d for column %d", n, i)
 				}
 				data = scratch.take(i, n)
 				if err = x.ReadBytesInto(data); err != nil {
-					return nil, err
+					return nil, BitSet{}, err
 				}
 				if err = x.SkipPadding(int64(n)); err != nil {
-					return nil, err
+					return nil, BitSet{}, err
 				}
 			} else if ioLen < 0 {
 				data = scratch.take(i, -ioLen)
@@ -111,16 +117,16 @@ func ReadRowData(x *XDRReader, rowDescriptor []FieldDescriptor, scratch *rowScra
 			} else {
 				data = scratch.take(i, ioLen-1)
 				if err = x.ReadBytesInto(data); err != nil {
-					return nil, err
+					return nil, BitSet{}, err
 				}
 				err = x.SkipPadding(int64(ioLen - 1))
 			}
 			if err != nil {
-				return nil, err
+				return nil, BitSet{}, err
 			}
 		}
 	}
-	return &SQLData{Nulls: nullsBitset, RowData: scratch.data, RowDescriptor: rowDescriptor}, nil
+	return scratch.data, nullsBitset, nil
 }
 
 // WriteRowData writes the null-bitset and values in protocol 13+ format.
