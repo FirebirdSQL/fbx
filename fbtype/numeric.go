@@ -525,6 +525,23 @@ func encodeNumericText(n Numeric) (newBuf []byte, err error) {
 	return n.numberTextBytes(), nil
 }
 
+func encodeNumericString(n Numeric) (string, error) {
+	if !n.Valid {
+		return "", nil
+	}
+	if err := validateNumericRepresentable(n); err != nil {
+		return "", err
+	}
+
+	if n.Int == nil || (n.Int.Sign() == 0 && n.Exp >= 0) {
+		return "0", nil
+	}
+
+	// A signed INT128 with a decimal point fits in 41 bytes.
+	var buf [41]byte
+	return string(n.formatNumber(buf[:0])), nil
+}
+
 // PlanScan returns a scan plan for supported Firebird NUMERIC and DECIMAL target values.
 func (NumericCodec) PlanScan(m *Map, typeMetadata TypeMetadata, target any) ScanPlan {
 	switch target.(type) {
