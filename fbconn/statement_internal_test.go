@@ -3,6 +3,7 @@ package fbconn
 import (
 	"bytes"
 	"context"
+	"os"
 	"testing"
 	"time"
 
@@ -112,7 +113,7 @@ func (c *prepareCleanupTestConn) Write(p []byte) (int, error) {
 }
 
 func TestPrepareErrorCleanup(t *testing.T) {
-	for _, mode := range []string{"success", "write error", "allocation error", "closed by error handler"} {
+	for _, mode := range []string{"success", "write error", "write timeout", "canceled before free", "allocation error", "closed by error handler"} {
 		t.Run(mode, func(t *testing.T) {
 			var responses bytes.Buffer
 			w := fbproto.NewXDRWriter(&responses)
@@ -142,18 +143,25 @@ func TestPrepareErrorCleanup(t *testing.T) {
 				}
 			}()
 
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			cleanupErr := &fbconnError{msg: "cleanup write failed", safeToRetry: true}
 			var prepareBytes int
 			conn.config.OnFbError = func(_ *FbConn, _ *FbError) bool {
 				prepareBytes = transport.written.Len()
-				if mode == "write error" {
+				switch mode {
+				case "write error":
 					transport.writeErr = cleanupErr
+				case "write timeout":
+					transport.writeErr = os.ErrDeadlineExceeded
+				case "canceled before free":
+					cancel()
 				}
 				return mode != "closed by error handler"
 			}
 
 			tx := &FBTransaction{Connection: conn, Handle: 7}
-			st, err := conn.PrepareTx(context.Background(), tx, "invalid SQL")
+			st, err := conn.PrepareTx(ctx, tx, "invalid SQL")
 			require.Nil(t, st)
 			var fbErr *FbError
 			require.ErrorAs(t, err, &fbErr)
@@ -174,9 +182,16 @@ func TestPrepareErrorCleanup(t *testing.T) {
 			} else {
 				require.True(t, conn.IsClosed())
 				require.Empty(t, cleanupBytes)
-				if mode == "write error" {
+				switch mode {
+				case "write error":
 					require.ErrorIs(t, err, cleanupErr)
-				} else {
+				case "write timeout":
+					require.NoError(t, ctx.Err())
+					require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+					require.NotErrorIs(t, err, context.DeadlineExceeded)
+				case "canceled before free":
+					require.ErrorIs(t, err, context.Canceled)
+				default:
 					require.Same(t, fbErr, err)
 				}
 			}

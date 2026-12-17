@@ -146,9 +146,7 @@ func (b *batchInsert) run(ctx context.Context) (affected int64, err error) {
 	}
 	sourceRead := false
 	defer func() {
-		cleanupCtx, cancel := cleanupContext(ctx)
-		defer cancel()
-		cleanupErr := batch.Close(cleanupCtx)
+		cleanupErr := batch.Close(ctx)
 		if cleanupErr != nil && !b.conn.IsClosed() {
 			b.conn.die()
 		}
@@ -207,8 +205,10 @@ func (b *batchInsert) run(ctx context.Context) (affected int64, err error) {
 // mode, a row error rolls back the entire execution.
 //
 // Errors after reading starts are not safe to retry with the same source.
-// Context cancellation is checked between source calls; blocking source methods
-// must handle context cancellation themselves.
+// BatchInsert checks ctx between source calls. Blocking source methods must
+// handle cancellation themselves. BatchInsert also uses ctx to release its batch
+// and statement. If cleanup fails, the connection is closed. An error during
+// cleanup can be returned after the rows have been committed.
 //
 // Table and column identifiers are quoted and case-sensitive. Use upper-case
 // identifiers for objects created with regular, unquoted SQL identifiers.

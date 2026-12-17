@@ -441,9 +441,7 @@ func (c *Conn) prepareBatchTx(ctx context.Context, tx *dbTx, sql string, opts Ba
 	}
 
 	if err != nil && st != nil {
-		cleanupCtx, cancel := cleanupContext(ctx)
-		defer cancel()
-		if deallocErr := st.Deallocate(cleanupCtx); deallocErr != nil {
+		if deallocErr := st.Deallocate(ctx); deallocErr != nil {
 			c.die()
 			err = operationerror.Join(err, deallocErr)
 		}

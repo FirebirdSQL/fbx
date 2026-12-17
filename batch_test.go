@@ -1,7 +1,9 @@
 package fbx_test
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +11,7 @@ import (
 	"github.com/firebirdsql/fbx"
 	"github.com/firebirdsql/fbx/fbconn"
 	"github.com/firebirdsql/fbx/fbconn/ctxwatch"
+	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/firebirdsql/fbx/fbxtest"
 	"github.com/stretchr/testify/require"
 )
@@ -509,60 +512,91 @@ func TestPrepareBatchWithOptionsBufferBytes(t *testing.T) {
 	}, loadBatchDMLRows(t, ctx, conn, table))
 }
 
+// A Flush of an existing batch reads two responses: the data message and its sync.
+// Cancel after both have been read so the connection is still synchronized.
+type cancelOnBatchFlushSync struct {
+	cancel    context.CancelFunc
+	responses int
+}
+
+func (w *cancelOnBatchFlushSync) Write(line []byte) (int, error) {
+	if bytes.HasPrefix(line, []byte("S\tResponse ")) {
+		w.responses++
+		if w.responses == 2 {
+			w.cancel()
+		}
+	}
+	return len(line), nil
+}
+
 func TestPrepareBatchWithOptionsBufferBytesOverflow(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
-
-	requestCtx, cancelRequest := context.WithCancel(ctx)
-	defer cancelRequest()
-	config := defaultConnTestRunner.CreateConfig(ctx, t)
-	config.OnFbError = func(_ *fbconn.FbConn, _ *fbconn.FbError) bool {
-		cancelRequest()
-		return true
-	}
-	conn := mustConnect(t, config)
-	defer closeConn(t, conn)
-	skipIfBatchUnsupported(ctx, t, conn)
-
-	inspect := mustConnectString(t, defaultConnTestRunner.CreateConfig(ctx, t).ConnString())
+	cfg := defaultConnTestRunner.CreateConfig(ctx, t)
+	cfg.DefaultQueryExecMode = fbx.QueryExecModeExec
+	inspect := mustConnect(t, cfg)
 	defer closeConn(t, inspect)
+	skipIfBatchUnsupported(ctx, t, inspect)
 
-	table := batchTestTableName(t, "fbx_pb_opts_overflow")
+	for _, tc := range []struct {
+		name            string
+		cancelAfterSync bool
+	}{
+		{name: "live_context"},
+		{name: "cancel_after_sync", cancelAfterSync: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			table := fmt.Sprintf("fbx_batch_overflow_%x", time.Now().UnixNano())
+			_, err := inspect.Exec(ctx, "create table "+table+" (id integer primary key, note varchar(512))")
+			require.NoError(t, err)
+			defer func() {
+				_, err := inspect.Exec(ctx, "drop table "+table)
+				require.NoError(t, err)
+			}()
 
-	_, err := conn.Exec(ctx, "recreate table "+table+" (id integer not null primary key, note varchar(512))")
-	require.NoError(t, err)
+			conn := mustConnect(t, cfg)
+			defer closeConn(t, conn)
+			pb, err := conn.PrepareBatchWithOptions(ctx, "insert into "+table+" (id, note) values (?, ?)", fbx.BatchOptions{BufferBytes: 4096})
+			require.NoError(t, err)
+			defer func() { require.NoError(t, pb.Close(ctx)) }()
 
-	pb, err := conn.PrepareBatchWithOptions(ctx, "insert into "+table+" (id, note) values (?, ?)", fbx.BatchOptions{
-		BufferBytes: 4096,
-	})
-	require.NoError(t, err)
-	defer func() {
-		require.NoError(t, pb.Close(ctx))
-	}()
+			require.NoError(t, pb.Add(0, "already flushed"))
+			require.NoError(t, pb.Flush(ctx))
+			for id := 1; id <= 32; id++ {
+				require.NoError(t, pb.Add(id, strings.Repeat("a", 256)))
+			}
+			require.Positive(t, pb.PendingBytes())
 
-	require.NoError(t, pb.Add(0, "already flushed"))
-	require.NoError(t, pb.Flush(ctx))
-	for id := 1; id <= 32; id++ {
-		require.NoError(t, pb.Add(id, strings.Repeat("a", 256)))
+			requestCtx, cancelRequest := context.WithCancel(ctx)
+			defer cancelRequest()
+			if tc.cancelAfterSync {
+				conn.FbConn().Client().Trace(&cancelOnBatchFlushSync{cancel: cancelRequest}, fbproto.TracerOptions{SuppressTimestamps: true})
+			}
+			result, err := pb.Exec(requestCtx)
+			conn.FbConn().Client().Untrace()
+			require.ErrorContains(t, err, "Internal buffer overflow")
+			require.False(t, fbconn.SafeToRetry(err))
+			require.Zero(t, result.Affected)
+			require.Zero(t, pb.PendingBytes())
+			require.Empty(t, loadBatchDMLRows(t, ctx, inspect, table))
+
+			if tc.cancelAfterSync {
+				require.ErrorIs(t, err, context.Canceled)
+				require.ErrorContains(t, pb.Add(99, "blocked until reset"), "pending cleanup")
+				_, err = pb.Exec(ctx)
+				require.ErrorContains(t, err, "pending cleanup")
+				require.NoError(t, pb.Cancel(ctx))
+			}
+			result, err = pb.Exec(ctx)
+			require.NoError(t, err)
+			require.Zero(t, result.Affected, "reset must also discard rows from earlier Flush calls")
+			require.NoError(t, pb.Add(10, "after reset"))
+			result, err = pb.Exec(ctx)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, result.Affected)
+			require.Equal(t, []batchDMLRow{{ID: 10, Note: "after reset"}}, loadBatchDMLRows(t, ctx, inspect, table))
+		})
 	}
-	require.Greater(t, pb.PendingBytes(), 0)
-
-	result, err := pb.Exec(requestCtx)
-	require.Error(t, err)
-	require.ErrorIs(t, err, context.Canceled)
-	require.False(t, fbconn.SafeToRetry(err))
-	require.EqualValues(t, 0, result.Affected)
-	require.ErrorContains(t, err, "Internal buffer overflow")
-	require.Zero(t, pb.PendingBytes())
-	require.Empty(t, loadBatchDMLRows(t, ctx, inspect, table))
-	result, err = pb.Exec(ctx)
-	require.NoError(t, err)
-	require.Zero(t, result.Affected, "reset must also discard rows from earlier Flush calls")
-	require.NoError(t, pb.Add(10, "after reset"))
-	result, err = pb.Exec(ctx)
-	require.NoError(t, err)
-	require.EqualValues(t, 1, result.Affected)
-	require.Equal(t, []batchDMLRow{{ID: 10, Note: "after reset"}}, loadBatchDMLRows(t, ctx, inspect, table))
 }
 
 func TestTxPrepareBatchWithOptionsBufferBytesCommit(t *testing.T) {
