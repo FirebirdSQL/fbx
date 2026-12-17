@@ -736,6 +736,11 @@ func TestNumericScanScientificExact(t *testing.T) {
 			want: "0.0" + strings.Repeat("9", 37),
 		},
 		{
+			name: "trailing zero beyond maximum scale",
+			src:  "-1.0e-38",
+			want: "-0." + strings.Repeat("0", 37) + "10",
+		},
+		{
 			name: "trailing zeros preserved",
 			src:  "1.2300e2",
 			want: "123.00",
