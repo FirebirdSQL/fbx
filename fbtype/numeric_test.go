@@ -1335,3 +1335,374 @@ func TestNumericUnmarshalJSON(t *testing.T) {
 		})
 	}
 }
+
+func exactWireInt64(n fbtype.Numeric) (int64, bool) {
+	if n.Int == nil || !n.Valid {
+		return 0, false
+	}
+	if n.Exp > 0 || n.Exp < -38 {
+		return 0, false
+	}
+	if n.Exp == 0 {
+		if !n.Int.IsInt64() {
+			return 0, false
+		}
+		return n.Int.Int64(), true
+	}
+	pow := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(-n.Exp)), nil)
+	q := new(big.Int)
+	rem := new(big.Int)
+	q.QuoRem(n.Int, pow, rem)
+	if rem.Sign() != 0 || !q.IsInt64() {
+		return 0, false
+	}
+	return q.Int64(), true
+}
+
+func numericWire(t *testing.T, coefficient string, exp int32, scale int32, length uint32) []byte {
+	t.Helper()
+	z, ok := new(big.Int).SetString(coefficient, 10)
+	require.True(t, ok)
+	buf, err := fbtype.EncodeNumericBinaryFB(nil, fbtype.Numeric{Int: z, Exp: exp, Valid: true}, scale, length)
+	require.NoError(t, err)
+	return buf
+}
+
+func TestNumericFastPathScaledInt64(t *testing.T) {
+	codec := fbtype.NumericCodec{}
+	m := fbtype.NewMap()
+
+	type targetCase struct {
+		name string
+		scan func(t *testing.T, metadata fbtype.TypeMetadata, src []byte, oracle fbtype.Numeric)
+	}
+	targets := []targetCase{
+		{
+			name: "Numeric",
+			scan: func(t *testing.T, metadata fbtype.TypeMetadata, src []byte, oracle fbtype.Numeric) {
+				got := mustParseNumeric(t, "42")
+				require.NoError(t, m.Scan(metadata, src, &got))
+				assert.Equal(t, oracle.Exp, got.Exp)
+				assert.Equal(t, 0, got.Int.Cmp(oracle.Int))
+				assert.True(t, got.Valid)
+			},
+		},
+		{
+			name: "int64",
+			scan: func(t *testing.T, metadata fbtype.TypeMetadata, src []byte, oracle fbtype.Numeric) {
+				want, exact := exactWireInt64(oracle)
+				var got int64 = 7
+				err := m.Scan(metadata, src, &got)
+				if !exact {
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), "cannot be represented exactly")
+					assert.Equal(t, int64(7), got)
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, want, got)
+			},
+		},
+		{
+			name: "float64",
+			scan: func(t *testing.T, metadata fbtype.TypeMetadata, src []byte, oracle fbtype.Numeric) {
+				want, err := oracle.Float64Value()
+				require.NoError(t, err)
+				var got float64
+				require.NoError(t, m.Scan(metadata, src, &got))
+				assert.Equal(t, want.Float64, got)
+			},
+		},
+		{
+			name: "string",
+			scan: func(t *testing.T, metadata fbtype.TypeMetadata, src []byte, oracle fbtype.Numeric) {
+				var got string
+				require.NoError(t, m.Scan(metadata, src, &got))
+				assert.Equal(t, oracle.String(), got)
+			},
+		},
+		{
+			name: "DatabaseSQLValue",
+			scan: func(t *testing.T, metadata fbtype.TypeMetadata, src []byte, oracle fbtype.Numeric) {
+				got, err := codec.DecodeDatabaseSQLValue(nil, metadata, src)
+				require.NoError(t, err)
+				assert.Equal(t, oracle.String(), got)
+			},
+		},
+		{
+			name: "TextScanner",
+			scan: func(t *testing.T, metadata fbtype.TypeMetadata, src []byte, oracle fbtype.Numeric) {
+				var got fbtype.Text
+				require.NoError(t, m.Scan(metadata, src, &got))
+				assert.Equal(t, fbtype.Text{String: oracle.String(), Valid: true}, got)
+			},
+		},
+		{
+			name: "Int64Scanner",
+			scan: func(t *testing.T, metadata fbtype.TypeMetadata, src []byte, oracle fbtype.Numeric) {
+				want, exact := exactWireInt64(oracle)
+				var got fbtype.Int8
+				err := m.Scan(metadata, src, &got)
+				if !exact {
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), "cannot be represented exactly")
+					assert.Equal(t, fbtype.Int8{}, got)
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, fbtype.Int8{Int64: want, Valid: true}, got)
+			},
+		},
+		{
+			name: "Float64Scanner",
+			scan: func(t *testing.T, metadata fbtype.TypeMetadata, src []byte, oracle fbtype.Numeric) {
+				want, err := oracle.Float64Value()
+				require.NoError(t, err)
+				var got fbtype.Float8
+				require.NoError(t, m.Scan(metadata, src, &got))
+				assert.Equal(t, want, got)
+			},
+		},
+	}
+
+	values := []struct {
+		name        string
+		coefficient string
+		scale       int32
+		typeID      uint32
+		length      uint32
+	}{
+		{name: "neg hundredths", coefficient: "-5", scale: -2, typeID: fbproto.SQL_TYPE_LONG, length: 4},
+		{name: "neg thousandths", coefficient: "-5", scale: -3, typeID: fbproto.SQL_TYPE_LONG, length: 4},
+		{name: "pos hundredths", coefficient: "5", scale: -2, typeID: fbproto.SQL_TYPE_LONG, length: 4},
+		{name: "zero scale", coefficient: "0", scale: -2, typeID: fbproto.SQL_TYPE_INT64, length: 8},
+		{name: "min int64", coefficient: strconv.FormatInt(math.MinInt64, 10), scale: 0, typeID: fbproto.SQL_TYPE_INT64, length: 8},
+		{name: "max int64", coefficient: strconv.FormatInt(math.MaxInt64, 10), scale: 0, typeID: fbproto.SQL_TYPE_INT64, length: 8},
+		{name: "scale -38", coefficient: "-5", scale: -38, typeID: fbproto.SQL_TYPE_INT64, length: 8},
+		{name: "exact scaled int", coefficient: "123456700", scale: -2, typeID: fbproto.SQL_TYPE_INT64, length: 8},
+		{name: "smallint", coefficient: "-5", scale: -2, typeID: fbproto.SQL_TYPE_SHORT, length: 2},
+		{name: "int128 fits int64", coefficient: "-5", scale: -2, typeID: fbproto.SQL_TYPE_INT128, length: 16},
+		{name: "int128 min int64", coefficient: strconv.FormatInt(math.MinInt64, 10), scale: 0, typeID: fbproto.SQL_TYPE_INT128, length: 16},
+		{name: "int128 max int64", coefficient: strconv.FormatInt(math.MaxInt64, 10), scale: 0, typeID: fbproto.SQL_TYPE_INT128, length: 16},
+	}
+
+	for _, value := range values {
+		z, ok := new(big.Int).SetString(value.coefficient, 10)
+		require.True(t, ok)
+		oracle := fbtype.Numeric{Int: z, Exp: value.scale, Valid: true}
+		metadata := fbtype.NewTypeMetadata(value.typeID, 1, value.length, value.scale)
+		src := numericWire(t, value.coefficient, value.scale, value.scale, value.length)
+		for _, target := range targets {
+			t.Run(value.name+"/"+target.name, func(t *testing.T) {
+				target.scan(t, metadata, src, oracle)
+			})
+		}
+	}
+
+	wideCoeff := "170141183460469231731687303715884105727"
+	wideNeg := "-170141183460469231731687303715884105728"
+	belowMin := "-9223372036854775809"
+	for _, coefficient := range []string{wideCoeff, wideNeg, belowMin} {
+		t.Run("wide/"+coefficient, func(t *testing.T) {
+			z, ok := new(big.Int).SetString(coefficient, 10)
+			require.True(t, ok)
+			oracle := fbtype.Numeric{Int: z, Exp: 0, Valid: true}
+			metadata := fbtype.NewTypeMetadata(fbproto.SQL_TYPE_INT128, 2, 16, 0)
+			src := numericWire(t, coefficient, 0, 0, 16)
+
+			var got fbtype.Numeric
+			require.NoError(t, m.Scan(metadata, src, &got))
+			assert.Equal(t, 0, got.Int.Cmp(oracle.Int))
+			assert.Equal(t, int32(0), got.Exp)
+
+			wantFloat, err := oracle.Float64Value()
+			require.NoError(t, err)
+			var f fbtype.Float8
+			require.NoError(t, m.Scan(metadata, src, &f))
+			assert.Equal(t, wantFloat, f)
+
+			var s string
+			require.NoError(t, m.Scan(metadata, src, &s))
+			assert.Equal(t, oracle.String(), s)
+
+			sqlValue, err := codec.DecodeDatabaseSQLValue(nil, metadata, src)
+			require.NoError(t, err)
+			assert.Equal(t, oracle.String(), sqlValue)
+
+			var i int64 = 7
+			err = m.Scan(metadata, src, &i)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "out of range for int64")
+			assert.Equal(t, int64(7), i)
+		})
+	}
+}
+
+func TestNumericFastPathNullAndErrors(t *testing.T) {
+	m := fbtype.NewMap()
+	codec := fbtype.NumericCodec{}
+	metadata := fbtype.NewTypeMetadata(fbproto.SQL_TYPE_INT64, 1, 8, -2)
+
+	n := mustParseNumeric(t, "42")
+	require.NoError(t, m.Scan(metadata, nil, &n))
+	assert.Equal(t, fbtype.Numeric{}, n)
+
+	var i int64 = 7
+	err := m.Scan(metadata, nil, &i)
+	require.Error(t, err)
+	assert.Equal(t, int64(7), i)
+
+	var f float64 = 1
+	err = m.Scan(metadata, nil, &f)
+	require.Error(t, err)
+	assert.Equal(t, float64(1), f)
+
+	s := "stale"
+	err = m.Scan(metadata, nil, &s)
+	require.Error(t, err)
+	assert.Equal(t, "stale", s)
+
+	text := fbtype.Text{String: "stale", Valid: true}
+	require.NoError(t, m.Scan(metadata, nil, &text))
+	assert.Equal(t, fbtype.Text{}, text)
+
+	i8 := fbtype.Int8{Int64: 7, Valid: true}
+	require.NoError(t, m.Scan(metadata, nil, &i8))
+	assert.Equal(t, fbtype.Int8{}, i8)
+
+	f8 := fbtype.Float8{Float64: 1, Valid: true}
+	require.NoError(t, m.Scan(metadata, nil, &f8))
+	assert.Equal(t, fbtype.Float8{}, f8)
+
+	sqlValue, err := codec.DecodeDatabaseSQLValue(nil, metadata, nil)
+	require.NoError(t, err)
+	assert.Nil(t, sqlValue)
+
+	n = mustParseNumeric(t, "42")
+	err = m.Scan(metadata, []byte{1, 2, 3, 4}, &n)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid wire length")
+	assert.Equal(t, fbtype.Numeric{}, n)
+
+	badScale := fbtype.NewTypeMetadata(fbproto.SQL_TYPE_LONG, 1, 4, 1)
+	n = mustParseNumeric(t, "42")
+	err = m.Scan(badScale, []byte{0, 0, 0, 1}, &n)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "outside the Firebird range")
+	assert.Equal(t, fbtype.Numeric{}, n)
+
+	shortMeta := fbtype.NewTypeMetadata(fbproto.SQL_TYPE_SHORT, 1, 2, 0)
+	n = mustParseNumeric(t, "42")
+	err = m.Scan(shortMeta, numericWire(t, "32768", 0, 0, 4), &n)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "out of range for SMALLINT storage")
+	assert.Equal(t, fbtype.Numeric{}, n)
+
+	direct := mustParseNumeric(t, "42")
+	require.NoError(t, fbtype.DecodeNumericBinaryFB(&direct, nil, 0))
+	assert.Equal(t, fbtype.Numeric{}, direct)
+}
+
+func encodeNumericBench(b *testing.B, coefficient string, exp int32, scale int32, length uint32) []byte {
+	b.Helper()
+	z, ok := new(big.Int).SetString(coefficient, 10)
+	if !ok {
+		b.Fatalf("invalid coefficient %s", coefficient)
+	}
+	buf, err := fbtype.EncodeNumericBinaryFB(nil, fbtype.Numeric{Int: z, Exp: exp, Valid: true}, scale, length)
+	if err != nil {
+		b.Fatal(err)
+	}
+	return buf
+}
+
+func benchmarkNumericPlanScan(b *testing.B, metadata fbtype.TypeMetadata, src []byte, dst any) {
+	b.Helper()
+	plan := fbtype.NumericCodec{}.PlanScan(nil, metadata, dst)
+	if plan == nil {
+		b.Fatal("no scan plan")
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := plan.Scan(src, dst); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkNumericDecode(b *testing.B) {
+	int64Scale0 := fbtype.NewTypeMetadata(fbproto.SQL_TYPE_INT64, 1, 8, 0)
+	int64ScaleNeg2 := fbtype.NewTypeMetadata(fbproto.SQL_TYPE_INT64, 1, 8, -2)
+	int128Scale0 := fbtype.NewTypeMetadata(fbproto.SQL_TYPE_INT128, 1, 16, 0)
+
+	srcInt64Scale0 := encodeNumericBench(b, "123456789", 0, 0, 8)
+	srcInt64ScaleNeg2 := encodeNumericBench(b, "123456700", -2, -2, 8)
+	srcInt128FitsInt64 := encodeNumericBench(b, "123456789", 0, 0, 16)
+	srcInt128Wide := encodeNumericBench(b, "170141183460469231731687303715884105727", 0, 0, 16)
+
+	b.Run("INT64/scale0/Numeric", func(b *testing.B) {
+		var dst fbtype.Numeric
+		benchmarkNumericPlanScan(b, int64Scale0, srcInt64Scale0, &dst)
+	})
+	b.Run("INT64/scale0/Int64", func(b *testing.B) {
+		var dst int64
+		benchmarkNumericPlanScan(b, int64Scale0, srcInt64Scale0, &dst)
+	})
+	b.Run("INT64/scale0/Float64", func(b *testing.B) {
+		var dst float64
+		benchmarkNumericPlanScan(b, int64Scale0, srcInt64Scale0, &dst)
+	})
+	b.Run("INT64/scale0/String", func(b *testing.B) {
+		var dst string
+		benchmarkNumericPlanScan(b, int64Scale0, srcInt64Scale0, &dst)
+	})
+
+	b.Run("INT64/scaleNeg2/Numeric", func(b *testing.B) {
+		var dst fbtype.Numeric
+		benchmarkNumericPlanScan(b, int64ScaleNeg2, srcInt64ScaleNeg2, &dst)
+	})
+	b.Run("INT64/scaleNeg2/Int64", func(b *testing.B) {
+		var dst int64
+		benchmarkNumericPlanScan(b, int64ScaleNeg2, srcInt64ScaleNeg2, &dst)
+	})
+	b.Run("INT64/scaleNeg2/Float64", func(b *testing.B) {
+		var dst float64
+		benchmarkNumericPlanScan(b, int64ScaleNeg2, srcInt64ScaleNeg2, &dst)
+	})
+	b.Run("INT64/scaleNeg2/String", func(b *testing.B) {
+		var dst string
+		benchmarkNumericPlanScan(b, int64ScaleNeg2, srcInt64ScaleNeg2, &dst)
+	})
+	b.Run("INT64/scaleNeg2/DatabaseSQLValue", func(b *testing.B) {
+		codec := fbtype.NumericCodec{}
+		var sink any
+		b.ReportAllocs()
+		for b.Loop() {
+			value, err := codec.DecodeDatabaseSQLValue(nil, int64ScaleNeg2, srcInt64ScaleNeg2)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sink = value
+		}
+		if sink == nil {
+			b.Fatal("missing sql value")
+		}
+	})
+
+	b.Run("INT128/fitsInt64/Numeric", func(b *testing.B) {
+		var dst fbtype.Numeric
+		benchmarkNumericPlanScan(b, int128Scale0, srcInt128FitsInt64, &dst)
+	})
+	b.Run("INT128/fitsInt64/Float64", func(b *testing.B) {
+		var dst float64
+		benchmarkNumericPlanScan(b, int128Scale0, srcInt128FitsInt64, &dst)
+	})
+	b.Run("INT128/wide/Numeric", func(b *testing.B) {
+		var dst fbtype.Numeric
+		benchmarkNumericPlanScan(b, int128Scale0, srcInt128Wide, &dst)
+	})
+	b.Run("INT128/wide/Float64", func(b *testing.B) {
+		var dst float64
+		benchmarkNumericPlanScan(b, int128Scale0, srcInt128Wide, &dst)
+	})
+}
