@@ -2,7 +2,10 @@ package fbconn
 
 import (
 	"context"
+	"os"
 	"testing"
+	"testing/iotest"
+	"time"
 
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/stretchr/testify/require"
@@ -179,4 +182,41 @@ func TestResultReaderNextRowAfterErrorDoesNotUseConnection(t *testing.T) {
 	result := &ResultReader{err: &FbError{Code: "HY008"}}
 
 	require.False(t, result.NextRow())
+}
+
+func TestResultReaderRowsAffectedTimeout(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+
+	for _, tt := range []struct {
+		name string
+		ctx  context.Context
+		want error
+	}{
+		{"canceled", canceled, context.Canceled},
+		{"deadline", expired, context.DeadlineExceeded},
+		{"transport", t.Context(), os.ErrDeadlineExceeded},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := newDetachTestConn(&noopConn{})
+			conn.client = fbproto.NewClient(iotest.ErrReader(os.ErrDeadlineExceeded), conn.writer, nil)
+			t.Cleanup(func() {
+				conn.asyncClose()
+				waitCleanupDone(t, conn)
+			})
+			require.NoError(t, conn.lock())
+			rr := ResultReader{
+				fbConn:               conn,
+				ctx:                  tt.ctx,
+				statementDescription: &StatementDescription{StatementInfo: &StatementInfo{StatementType: StatementUpdate}},
+				sqlMayHaveExecuted:   true,
+			}
+
+			_, err := rr.Close()
+			require.ErrorIs(t, err, tt.want)
+			require.False(t, SafeToRetry(err))
+		})
+	}
 }

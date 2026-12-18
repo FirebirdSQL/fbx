@@ -20,12 +20,13 @@ Use Prepare / PrepareTx to create a prepared statement and execute it using the 
 
 Context Support
 
-All potentially blocking operations take a context.Context. The default behavior when a context is canceled is for the
-method to immediately return. In most circumstances, this will also close the underlying connection. This behavior can
-be customized by using BuildContextWatcherHandler on the Config to create a ctxwatch.Handler with different behavior.
-This can be especially useful when queries that are frequently canceled and the overhead of creating new connections is
-a problem. DeadlineContextWatcherHandler and CancelRequestContextWatcherHandler can be used to introduce a delay before
-interrupting the query in such a way as to close the connection.
+By default, canceling the context of a prepared statement execution interrupts pending socket I/O.
+If the driver loses the reply, it discards the connection. In an explicit transaction, earlier
+uncommitted changes are then lost as well. Cancellation before sending the command on a ready
+connection leaves it usable.
+
+Applications can set [Config.BuildContextWatcherHandler] to use [CancelRequestContextWatcherHandler]
+to request server-side cancellation and allow time for a confirmed response.
 
 The CancelRequest method may be used to request the server cancel an in-progress query without forcing the
 client to abort.
@@ -39,8 +40,10 @@ the connection; closing it does not establish whether commit succeeded.
 
 [SafeToRetry] describes the complete failed call. Errors after SQL may have been
 sent, including commit and resource cleanup errors, cannot authorize repeating
-that SQL. A failed internal autocommit uses a separate bounded context for rollback
-on a usable connection, so the next query cannot inherit its changes.
+that SQL. Implicit commit and rollback use the operation's context, including
+rollback after a statement error. A caller using context.Background() sets no
+deadline for that exchange. An unresolved implicit transaction makes the
+connection unusable.
 
 Low-level event operations such as QueueEvent and CancelEvent use the context provided by the caller while waiting for
 the connection to become available and while waiting for the server response. Passing context.Background() means there

@@ -692,6 +692,8 @@ func (c *Conn) Config() *ConnConfig {
 
 // Exec executes sql inside internal transaction. sql can be either a prepared statement name or an SQL string. arguments should be referenced
 // positionally from the sql string as ?.
+// For a single SQL command with a temporary statement, ctx also controls its
+// release. A release error after a successful autocommit cannot undo the commit.
 // Pass one [BatchRows] argument to execute a complete batch with default options.
 // No rows remain queued after Exec returns. In autocommit mode, per-row errors
 // roll back the batch; an explicit transaction remains under caller control.
@@ -763,21 +765,31 @@ optionLoop:
 		}
 	}()
 
+	// Prepare and BLOB encoding can each start an implicit transaction.
+	// An existing transaction belongs to the caller of an earlier operation.
+	mayStartImplicitTx := tx == nil && c.config.Autocommit && !c.fbConn.ActiveBoundTx()
 	st, temporary, err := c.resolveStatement(ctx, tx, sql, mode)
-	if err != nil {
-		return fbconn.QueryStatus{}, err
+	if err == nil {
+		invalidateSQL = st.Description.SQL
+		if temporary {
+			defer func() {
+				if cleanupErr := st.Deallocate(ctx); cleanupErr != nil {
+					// Exec owns the only handle that could retry this release.
+					c.die()
+					err = operationerror.Join(err, cleanupErr)
+				}
+			}()
+		}
+		commandTag, err = c.execPrepared(ctx, tx, st, arguments)
 	}
-	invalidateSQL = st.Description.SQL
-	if temporary {
-		defer func() {
-			cleanupCtx, cancel := cleanupContext(ctx)
-			defer cancel()
-			if cleanupErr := st.Deallocate(cleanupCtx); cleanupErr != nil {
-				err = operationerror.Join(err, cleanupErr)
-			}
-		}()
+	if mayStartImplicitTx && err != nil {
+		// Canceling before Prepare or Execute can leave the transaction open
+		// even when the SQL is safe to retry.
+		if rbErr := c.fbConn.RollbackAutocommitTx(ctx); rbErr != nil && !errors.Is(err, rbErr) {
+			err = operationerror.Join(err, rbErr)
+		}
 	}
-	return c.execPrepared(ctx, tx, st, arguments)
+	return commandTag, err
 }
 
 // resolveStatement gives registered names precedence over the execution mode.
