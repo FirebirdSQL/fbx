@@ -3,6 +3,7 @@ package fbx
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/firebirdsql/fbx/internal/operationerror"
@@ -146,7 +147,14 @@ func (b *batchInsert) run(ctx context.Context) (affected int64, err error) {
 	}
 	sourceRead := false
 	defer func() {
-		err = b.conn.finishExecCleanup(ctx, err, batch.Close(ctx))
+		ctxErr := ctx.Err()
+		cleanupErr := batch.Close(ctx)
+		if ctxErr != nil && errors.Is(err, ctxErr) && errors.Is(cleanupErr, ctxErr) && !b.conn.IsClosed() {
+			b.conn.die()
+		} else {
+			err = b.conn.finishExecCleanup(ctx, err, cleanupErr)
+		}
+		err = operationerror.WithContext(err, ctxErr)
 		if sourceRead {
 			// Even a failed Next may advance the source. Repeating the call
 			// with the same source cannot replay the original rows reliably.
@@ -166,7 +174,10 @@ func (b *batchInsert) run(ctx context.Context) (affected int64, err error) {
 			return 0, err
 		}
 		values, err := b.rowSrc.Values()
-		if err := operationerror.Join(err, ctx.Err()); err != nil {
+		if err != nil {
+			return 0, err
+		}
+		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
 		err = batch.Add(values...)
@@ -181,7 +192,10 @@ func (b *batchInsert) run(ctx context.Context) (affected int64, err error) {
 		}
 	}
 
-	if err := operationerror.Join(b.rowSrc.Err(), ctx.Err()); err != nil {
+	if err := b.rowSrc.Err(); err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 

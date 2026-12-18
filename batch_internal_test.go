@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -323,7 +324,7 @@ func TestBatchInsertSourceErrors(t *testing.T) {
 	skipIfBatchUnsupported(testCtx, t, observer)
 	table := createBatchInsertTestTable(t, observer)
 
-	for _, stage := range []string{"before Next", "Next", "Values", "end of source", "first Next error"} {
+	for _, stage := range []string{"before Next", "Next", "Values", "end of source", "first Next error", "source canceled"} {
 		t.Run(stage, func(t *testing.T) {
 			conn := mustConnect(t, config)
 			defer func() { require.NoError(t, conn.Close(testCtx)) }()
@@ -339,6 +340,9 @@ func TestBatchInsertSourceErrors(t *testing.T) {
 				}
 				if calls == 4 {
 					cancel()
+					if stage == "source canceled" {
+						return nil, errors.Join(sourceErr, ctx.Err())
+					}
 					if stage == "end of source" {
 						return nil, sourceErr
 					}
@@ -361,6 +365,8 @@ func TestBatchInsertSourceErrors(t *testing.T) {
 				require.Zero(t, countStatementHandlesForSQL(t, conn, `insert into "`+table+`" ("ID") values (?)`))
 			} else {
 				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, 1, strings.Count(err.Error(), context.Canceled.Error()))
+				require.False(t, fbconn.Timeout(err))
 				require.True(t, conn.IsClosed(), "the canceled request cannot release the owned statement")
 				if stage == "before Next" {
 					require.Zero(t, calls)
@@ -368,7 +374,7 @@ func TestBatchInsertSourceErrors(t *testing.T) {
 					require.Equal(t, 4, calls)
 				}
 			}
-			if stage == "end of source" {
+			if stage == "end of source" || stage == "source canceled" {
 				require.ErrorIs(t, err, sourceErr)
 			}
 			require.Zero(t, count)
