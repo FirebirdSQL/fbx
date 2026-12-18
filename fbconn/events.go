@@ -8,6 +8,7 @@ import (
 
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/firebirdsql/fbx/internal/eventctx"
+	"github.com/firebirdsql/fbx/internal/operationerror"
 )
 
 const eventLockRetryInterval = 5 * time.Millisecond
@@ -69,7 +70,7 @@ func (fbConn *FbConn) CreateEventHandle(eventName string, handler EventHandler) 
 // Passing context.Background() means there is no driver-side timeout for this
 // low-level operation; use a context with cancellation or deadline when the
 // caller must be able to stop waiting.
-func (fbConn *FbConn) QueueEvent(ctx context.Context, handle *EventHandle) error {
+func (fbConn *FbConn) QueueEvent(ctx context.Context, handle *EventHandle) (err error) {
 	if handle == nil {
 		return errors.New("event handle is nil")
 	}
@@ -88,7 +89,14 @@ func (fbConn *FbConn) QueueEvent(ctx context.Context, handle *EventHandle) error
 	if err != nil {
 		return err
 	}
-	defer unwatch()
+	defer func() {
+		unwatch()
+		// A confirmed registration is lost if Unwatch closed the connection.
+		if err == nil && fbConn.IsClosed() {
+			handle.clearLocalID()
+			err = fbConn.closedError()
+		}
+	}()
 
 	eventID := handle.assignNewLocalID()
 	fbConn.registerEventHandle(eventID, handle)
@@ -98,26 +106,23 @@ func (fbConn *FbConn) QueueEvent(ctx context.Context, handle *EventHandle) error
 		EventItems:     handle.toEventBlock(),
 		EventID:        eventID,
 	}
-	if err := fbConn.client.WriteMessage(msg); err != nil {
+	if err := fbConn.withWriteLockAndFlush(func() error {
+		return fbConn.client.WriteMessage(msg)
+	}); err != nil {
+		err = networkContextError(ctx, err)
 		fbConn.unregisterEventHandle(eventID)
 		handle.clearLocalID()
 		fbConn.asyncClose()
-		return err
-	}
-
-	if err := fbConn.flushWithPotentialWriteReadDeadlock(); err != nil {
-		fbConn.unregisterEventHandle(eventID)
-		handle.clearLocalID()
-		fbConn.asyncClose()
-		return err
+		return operationerror.WithRetry(err, false)
 	}
 
 	response, err := fbConn.receiveMessage()
 	if err != nil {
+		readErr := normalizeTimeoutError(ctx, err)
 		fbConn.unregisterEventHandle(eventID)
 		handle.clearLocalID()
 		fbConn.asyncCloseAfterRead(ctx, err)
-		return normalizeTimeoutError(ctx, err)
+		return operationerror.WithRetry(readErr, false)
 	}
 
 	switch m := response.(type) {
@@ -181,20 +186,19 @@ func (fbConn *FbConn) CancelEvent(ctx context.Context, handle *EventHandle) erro
 		DatabaseHandle: 0,
 		EventID:        eventID,
 	}
-	if err := fbConn.client.WriteMessage(msg); err != nil {
+	if err := fbConn.withWriteLockAndFlush(func() error {
+		return fbConn.client.WriteMessage(msg)
+	}); err != nil {
+		err = networkContextError(ctx, err)
 		fbConn.asyncClose()
-		return err
-	}
-
-	if err := fbConn.flushWithPotentialWriteReadDeadlock(); err != nil {
-		fbConn.asyncClose()
-		return err
+		return operationerror.WithRetry(err, false)
 	}
 
 	response, err := fbConn.receiveMessage()
 	if err != nil {
+		readErr := normalizeTimeoutError(ctx, err)
 		fbConn.asyncCloseAfterRead(ctx, err)
-		return normalizeTimeoutError(ctx, err)
+		return operationerror.WithRetry(readErr, false)
 	}
 
 	switch m := response.(type) {

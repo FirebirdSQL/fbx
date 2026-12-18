@@ -255,27 +255,21 @@ func connectConfig(ctx context.Context, config *Config, target connectTarget) (*
 		return nil, &ConnectError{Config: config, err: err}
 	}
 
-	var allErrors []error
-
 	if config.CreateDatabase &&
 		!isValidPageSize(config.PageSize) &&
 		config.PageSize != 0 {
 		return nil, errInvalidPageSize
 	}
 
-	connectConfigs, errs := buildConnectOneConfigs(ctx, config)
-	if len(errs) > 0 {
-		allErrors = append(allErrors, errs...)
-	}
-
+	connectConfigs, allErrors := buildConnectOneConfigs(ctx, config)
 	if len(connectConfigs) == 0 {
-		return nil, &ConnectError{Config: config, err: fmt.Errorf("hostname resolving error: %w", errors.Join(allErrors...))}
+		return nil, &ConnectError{Config: config, err: fmt.Errorf("hostname resolving error: %w", joinConnectErrors(allErrors))}
 	}
 
 	fbConn, errs := connectPreferred(ctx, config, connectConfigs, target)
 	if len(errs) > 0 {
 		allErrors = append(allErrors, errs...)
-		return nil, &ConnectError{Config: config, err: errors.Join(allErrors...)}
+		return nil, &ConnectError{Config: config, err: joinConnectErrors(allErrors)}
 	}
 	// Check the selected connection after Unwatch and validation. Reporting a
 	// late close as a failed attempt could repeat op_create on another host.
@@ -3040,10 +3034,12 @@ func (fbConn *FbConn) CheckConn() error {
 	defer cancel()
 
 	_, err := fbConn.ReceiveMessage(ctx)
-	if err != nil {
-		if !Timeout(err) {
-			return err
-		}
+	if err != nil && !Timeout(err) {
+		return err
+	}
+	// A probe timeout is expected, but resetting the deadline can close the connection.
+	if fbConn.IsClosed() {
+		return fbConn.closedError()
 	}
 
 	return nil
@@ -3078,14 +3074,16 @@ func (fbConn *FbConn) Ping(ctx context.Context) (err error) {
 	if err = fbConn.withWriteLockAndFlush(func() error {
 		return fbConn.client.WriteMessage(&fbproto.OpPing{})
 	}); err != nil {
+		err = networkContextError(ctx, err)
 		fbConn.asyncClose()
-		return err
+		return operationerror.WithRetry(err, false)
 	}
 
 	msg, err := fbConn.receiveMessage()
 	if err != nil {
+		readErr := normalizeTimeoutError(ctx, err)
 		fbConn.asyncCloseAfterRead(ctx, err)
-		return normalizeTimeoutError(ctx, err)
+		return operationerror.WithRetry(readErr, false)
 	}
 
 	switch m := msg.(type) {

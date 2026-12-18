@@ -146,6 +146,20 @@ func (e *ConnectError) Unwrap() error {
 	return e.err
 }
 
+// A retryable failure on one host cannot authorize repeating work on another.
+func joinConnectErrors(attempts []error) error {
+	err := errors.Join(attempts...)
+	if len(attempts) < 2 {
+		return err
+	}
+	for _, attempt := range attempts {
+		if !SafeToRetry(attempt) {
+			return operationerror.WithRetry(err, false)
+		}
+	}
+	return err
+}
+
 type perDialConnectError struct {
 	address          string
 	originalHostname string
