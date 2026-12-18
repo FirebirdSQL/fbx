@@ -177,7 +177,7 @@ func TestEventDeadlineResetFailure(t *testing.T) {
 		t.Run(op, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			resetErr := errors.New("reset failed")
+			resetErr := &fbconnError{msg: "reset failed", safeToRetry: true}
 			wire := &cancelDeadlineErrorConn{cancel: cancel, deadlineSet: make(chan struct{}), resetErr: resetErr}
 			cfg, err := ParseConfig("database=employee")
 			require.NoError(t, err)
@@ -210,7 +210,7 @@ func TestEventDeadlineResetFailure(t *testing.T) {
 }
 
 func TestPingDeadlineErrors(t *testing.T) {
-	failure := errors.New("deadline failed")
+	failure := &fbconnError{msg: "deadline failed", safeToRetry: true}
 	writeErr := errors.New("ping write failed")
 	for _, tt := range []struct {
 		name              string

@@ -403,6 +403,17 @@ func TestBatchWriteFailureDisallowsRetry(t *testing.T) {
 	})
 }
 
+func requireBatchRequests(t *testing.T, transport *prepareCleanupTestConn, expected ...int) {
+	t.Helper()
+	r := fbproto.NewXDRReader(&transport.written)
+	for _, want := range expected {
+		got, err := r.ReadInt32()
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	require.Zero(t, transport.written.Len(), "unexpected data after the last batch request")
+}
+
 func TestBatchExecuteCommitFailurePreservesCompletion(t *testing.T) {
 	for _, phase := range []string{"lost_commit_reply", "canceled_before_commit"} {
 		t.Run(phase, func(t *testing.T) {
@@ -445,13 +456,7 @@ func TestBatchExecuteCommitFailurePreservesCompletion(t *testing.T) {
 			require.Empty(t, completion.Errors)
 			require.False(t, b.HasPending(), "the completion confirms that the server consumed the queue")
 
-			r := fbproto.NewXDRReader(&transport.written)
-			for _, want := range wantPacket {
-				got, err := r.ReadInt32()
-				require.NoError(t, err)
-				require.Equal(t, want, got)
-			}
-			require.Zero(t, transport.written.Len(), "no further messages after commit failure")
+			requireBatchRequests(t, transport, wantPacket...)
 		})
 	}
 }
@@ -559,11 +564,12 @@ func TestBatchExecuteRowErrorRollback(t *testing.T) {
 			} else {
 				require.NoError(t, writeProbeResponse(w, 0))
 			}
-			b, _ := newBatchProtocolTest(t, &input)
+			b, transport := newBatchProtocolTest(t, &input)
 			conn := b.st.conn
 			conn.config.Autocommit = true
-			conn.internalTransaction = &FBTransaction{Connection: conn, Handle: 42}
+			conn.internalTransaction = &FBTransaction{Connection: conn, Handle: 43}
 			completion, err := b.Execute(t.Context(), nil)
+			requireBatchRequests(t, transport, fbproto.Op_batch_exec, 42, 43, fbproto.Op_rollback, 43)
 			require.NotNil(t, completion)
 			require.Equal(t, []int64{1, -1}, completion.UpdateCounts)
 			require.Len(t, completion.Errors, 1)
@@ -629,13 +635,7 @@ func TestBatchExecuteCancellation(t *testing.T) {
 					require.ErrorAs(t, err, &fbErr)
 					require.Contains(t, fbErr.GdsCodes, fbproto.Isc_cancelled)
 				}
-				r := fbproto.NewXDRReader(&transport.written)
-				for _, want := range []int{fbproto.Op_batch_exec, 42, 42} {
-					got, err := r.ReadInt32()
-					require.NoError(t, err)
-					require.Equal(t, want, got)
-				}
-				require.Zero(t, transport.written.Len(), "no rollback is sent with an expired context")
+				requireBatchRequests(t, transport, fbproto.Op_batch_exec, 42, 42)
 				if explicit && !rowError {
 					written := transport.written.Len()
 					require.ErrorContains(t, b.Send(context.Background(), [][]byte{{0, 0, 0, 1}}), "requires Cancel")
@@ -730,19 +730,14 @@ func TestTransactionEndCanceledContextKeepsTransactionOpen(t *testing.T) {
 		{name: "rollback", end: func(ctx context.Context, tx *FBTransaction) error { return tx.Rollback(ctx) }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
+			conn, tx, _ := retryTestTransaction(t)
+			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-
-			conn := &FbConn{
-				status:             connStatusIdle,
-				activeTransactions: make(map[*FBTransaction]struct{}),
-			}
-			tx := &FBTransaction{Connection: conn, Handle: 1}
-			conn.activeTransactions[tx] = struct{}{}
 
 			err := tt.end(ctx, tx)
 
-			require.Error(t, err)
+			require.ErrorIs(t, err, context.Canceled)
+			require.True(t, SafeToRetry(err))
 			require.False(t, tx.Closed)
 			require.Contains(t, conn.activeTransactions, tx)
 			require.False(t, conn.IsClosed())

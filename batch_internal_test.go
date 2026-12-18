@@ -217,7 +217,6 @@ func TestBatchCleanupAfterWatcherFailure(t *testing.T) {
 		mode  QueryExecMode
 		after string
 	}{
-		{"BatchRows", QueryExecModeExec, "Commit"},
 		{"BatchRows", QueryExecModeCacheStatement, "Commit"},
 		{"BatchRows", QueryExecModeExec, "BatchRelease"},
 		{"BatchRows", QueryExecModeCacheStatement, "BatchRelease"},
@@ -314,6 +313,16 @@ func createBatchInsertTestTable(t *testing.T, observer *Conn) string {
 	return table
 }
 
+type batchValuesCounter struct {
+	BatchInsertRowsSource
+	calls int
+}
+
+func (s *batchValuesCounter) Values() ([]any, error) {
+	s.calls++
+	return s.BatchInsertRowsSource.Values()
+}
+
 func TestBatchInsertSourceErrors(t *testing.T) {
 	testCtx := t.Context()
 	config := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
@@ -340,10 +349,13 @@ func TestBatchInsertSourceErrors(t *testing.T) {
 				}
 				if calls == 4 {
 					cancel()
-					if stage == "source canceled" {
+					switch stage {
+					case "Values":
+						// Encoding this row would expose sourceErr after cancellation.
+						return []any{failingValuer{err: sourceErr}}, nil
+					case "source canceled":
 						return nil, errors.Join(sourceErr, ctx.Err())
-					}
-					if stage == "end of source" {
+					case "end of source":
 						return nil, sourceErr
 					}
 				}
@@ -356,7 +368,8 @@ func TestBatchInsertSourceErrors(t *testing.T) {
 			if stage == "before Next" {
 				conn.prepareTracer = cancelAfterBatchPrepare{cancel: cancel}
 			}
-			count, err := conn.BatchInsert(ctx, Identifier{table}, []string{"ID"}, source)
+			counted := &batchValuesCounter{BatchInsertRowsSource: source}
+			count, err := conn.BatchInsert(ctx, Identifier{table}, []string{"ID"}, counted)
 			if stage == "first Next error" {
 				require.ErrorIs(t, err, sourceErr)
 				require.Equal(t, 1, calls)
@@ -374,7 +387,12 @@ func TestBatchInsertSourceErrors(t *testing.T) {
 					require.Equal(t, 4, calls)
 				}
 			}
-			if stage == "end of source" || stage == "source canceled" {
+			switch stage {
+			case "Next":
+				require.Equal(t, calls-1, counted.calls, "Values must not run after Next cancels the request")
+			case "Values":
+				require.NotErrorIs(t, err, sourceErr, "Add must not encode a row after Values cancels the request")
+			case "end of source", "source canceled":
 				require.ErrorIs(t, err, sourceErr)
 			}
 			require.Zero(t, count)

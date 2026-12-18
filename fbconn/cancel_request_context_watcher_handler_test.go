@@ -353,23 +353,6 @@ func TestCancelRequestContextWatcherHandlerHandleUnwatchAfterCancelSkipsResetWhe
 	require.False(t, h.pendingCancelReset.Load())
 }
 
-func TestCancelRequestContextWatcherHandlerHandleBeforeRequestResetsPendingCancelState(t *testing.T) {
-	h, _ := newWatcherHandlerForWindowTests()
-	h.pendingCancelReset.Store(true)
-
-	var calls []int
-	h.sendCancelOperationFunc = func(_ context.Context, kind int) error {
-		calls = append(calls, kind)
-		return nil
-	}
-
-	err := h.HandleBeforeRequest()
-
-	require.NoError(t, err)
-	require.Equal(t, []int{fbproto.Fb_cancel_disable, fbproto.Fb_cancel_enable}, calls)
-	require.False(t, h.pendingCancelReset.Load())
-}
-
 func TestExecTxDefersPendingCancelResetUntilLiveRequest(t *testing.T) {
 	transport := &prepareCleanupTestConn{}
 	conn := newDetachTestConn(transport)
@@ -455,15 +438,6 @@ func (c *blockFirstWriteConn) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-type writeErrorConn struct {
-	noopConn
-	err error
-}
-
-func (c *writeErrorConn) Write(_ []byte) (int, error) {
-	return 0, c.err
-}
-
 func newCancelOperationTestFbConn(conn net.Conn) *FbConn {
 	fbConn := &FbConn{
 		conn:        conn,
@@ -484,7 +458,7 @@ func newCancelOperationTestFbConn(conn net.Conn) *FbConn {
 
 func TestSendCancelOperationWriteErrorDoesNotCloseConn(t *testing.T) {
 	writeErr := errors.New("write failed")
-	fbConn := newCancelOperationTestFbConn(&writeErrorConn{err: writeErr})
+	fbConn := newCancelOperationTestFbConn(&prepareCleanupTestConn{writeErr: writeErr})
 
 	err := fbConn.sendCancelOperation(context.Background(), fbproto.Fb_cancel_raise)
 

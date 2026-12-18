@@ -443,66 +443,37 @@ func TestResultReaderAutocommitCancellation(t *testing.T) {
 func TestInternalCommitRefusalRollsBack(t *testing.T) {
 	for _, rollbackFails := range []bool{false, true} {
 		t.Run(fmt.Sprintf("rollback_fails=%t", rollbackFails), func(t *testing.T) {
-			conn, tx, server := retryTestTransaction(t)
-			done := make(chan error, 1)
-			go func() {
-				r, w := fbproto.NewXDRReader(server), fbproto.NewXDRWriter(server)
-				if err := retryTestRequest(r, fbproto.Op_commit); err != nil {
-					done <- err
-					return
-				}
-				if err := retryTestResponse(w, fbproto.Isc_deadlock); err != nil {
-					done <- err
-					return
-				}
-				if err := retryTestRequest(r, fbproto.Op_rollback); err != nil {
-					done <- err
-					return
-				}
+			synctest.Test(t, func(t *testing.T) {
+				conn, tx, peer := retryTestTransaction(t)
+				require.NoError(t, peer.SetDeadline(time.Now().Add(time.Minute)))
+				result := make(chan error, 1)
+				go func() { result <- conn.commitInternalTx(context.Background(), tx) }()
+
+				r, w := fbproto.NewXDRReader(peer), fbproto.NewXDRWriter(peer)
+				require.NoError(t, retryTestRequest(r, fbproto.Op_commit))
+				require.NoError(t, retryTestResponse(w, fbproto.Isc_deadlock))
+				require.NoError(t, retryTestRequest(r, fbproto.Op_rollback))
+				time.Sleep(10 * time.Second) // Virtual time, longer than the old cleanup timeout.
 				code := 0
 				if rollbackFails {
 					code = fbproto.Isc_lock_conflict
 				}
-				done <- retryTestResponse(w, code)
-			}()
-			err := conn.commitInternalTx(context.Background(), tx)
-			var fbErr *FbError
-			require.ErrorAs(t, err, &fbErr)
-			assert.Contains(t, fbErr.GdsCodes, fbproto.Isc_deadlock)
-			assert.False(t, SafeToRetry(err))
-			require.NoError(t, <-done)
-			assert.Equal(t, rollbackFails, conn.IsClosed())
-			if !rollbackFails {
-				assert.False(t, conn.ActiveTx())
-			}
-			if rollbackFails {
-				assert.Contains(t, err.Error(), "rollback internal tx")
-			}
+				require.NoError(t, retryTestResponse(w, code))
+
+				err := <-result
+				var fbErr *FbError
+				require.ErrorAs(t, err, &fbErr)
+				require.Contains(t, fbErr.GdsCodes, fbproto.Isc_deadlock)
+				require.False(t, SafeToRetry(err))
+				require.Equal(t, rollbackFails, conn.IsClosed())
+				if rollbackFails {
+					require.Contains(t, err.Error(), "rollback internal tx")
+				} else {
+					require.False(t, conn.ActiveTx())
+				}
+			})
 		})
 	}
-}
-
-func TestRejectedCommitRollbackWithBackground(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		conn, tx, peer := retryTestTransaction(t)
-		require.NoError(t, peer.SetDeadline(time.Now().Add(time.Minute)))
-		result := make(chan error, 1)
-		go func() { result <- conn.commitInternalTx(context.Background(), tx) }()
-
-		r, w := fbproto.NewXDRReader(peer), fbproto.NewXDRWriter(peer)
-		require.NoError(t, retryTestRequest(r, fbproto.Op_commit))
-		require.NoError(t, retryTestResponse(w, fbproto.Isc_deadlock))
-		require.NoError(t, retryTestRequest(r, fbproto.Op_rollback))
-		time.Sleep(10 * time.Second) // Virtual time, longer than the old cleanup timeout.
-		require.NoError(t, retryTestResponse(w, 0))
-
-		err := <-result
-		var fbErr *FbError
-		require.ErrorAs(t, err, &fbErr)
-		require.Contains(t, fbErr.GdsCodes, fbproto.Isc_deadlock)
-		require.False(t, conn.IsClosed())
-		require.False(t, conn.ActiveTx())
-	})
 }
 
 func TestResultReaderReleasesStatementWithBackground(t *testing.T) {
@@ -701,17 +672,6 @@ func TestTransactionEndRejectsUnexpectedReply(t *testing.T) {
 			require.NoError(t, <-done)
 		})
 	}
-}
-
-func TestTransactionCommitCanceledBeforeSendIsRetryable(t *testing.T) {
-	conn, tx, _ := retryTestTransaction(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	err := tx.Commit(ctx)
-	require.ErrorIs(t, err, context.Canceled)
-	assert.True(t, SafeToRetry(err), "the commit command itself has not been sent")
-	assert.False(t, conn.IsClosed())
-	assert.False(t, tx.Closed)
 }
 
 var errLostCommitReply = errors.New("retryTest: discard the commit response")
