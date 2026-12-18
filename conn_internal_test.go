@@ -1001,7 +1001,7 @@ func TestExecCancelAfterCommitBeforeStatementDeallocation(t *testing.T) {
 	config.DefaultQueryExecMode = QueryExecModeExec
 	const sql = "execute block as declare v integer; begin v = 1; end"
 
-	for _, name := range []string{"temporary", "named"} {
+	for _, name := range []string{"temporary", "temporary/closed", "named"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, stop := context.WithTimeout(t.Context(), 15*time.Second)
 			defer stop()
@@ -1027,6 +1027,10 @@ func TestExecCancelAfterCommitBeforeStatementDeallocation(t *testing.T) {
 					commitSent = true
 				case commitSent && strings.HasPrefix(line, "S\tResponse failure=false"):
 					commitSent = false
+					if name == "temporary/closed" {
+						// Force SetDeadline to fail after Commit succeeded.
+						_ = conn.FbConn().Conn().Close()
+					}
 					cancel()
 				case line == "C\tFreeStatement\n":
 					frees++
@@ -1037,8 +1041,12 @@ func TestExecCancelAfterCommitBeforeStatementDeallocation(t *testing.T) {
 			_, err := conn.Exec(requestCtx, query)
 			require.ErrorIs(t, requestCtx.Err(), context.Canceled)
 			require.Zero(t, frees)
-			if name == "temporary" {
+			if name != "named" {
+				if name == "temporary/closed" {
+					require.ErrorIs(t, err, fbconn.ErrConnClosed)
+				}
 				require.ErrorIs(t, err, context.Canceled)
+				require.False(t, fbconn.Timeout(err))
 				require.False(t, fbconn.SafeToRetry(err))
 				require.True(t, conn.IsClosed())
 				return

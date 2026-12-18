@@ -45,10 +45,7 @@ func (c *Conn) execBatchRows(ctx context.Context, tx *dbTx, sql string, mode Que
 				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("rollback internal tx: %w", rbErr))
 			}
 		}
-		if cleanupErr != nil && !c.IsClosed() {
-			c.die()
-		}
-		err = operationerror.Join(err, cleanupErr)
+		err = c.finishExecCleanup(ctx, err, cleanupErr)
 		if err != nil && b.st != nil && c.statementCache != nil {
 			c.statementCache.Invalidate(b.st.Description.SQL)
 		}
@@ -543,9 +540,15 @@ func (b *PreparedBatch) Close(ctx context.Context) error {
 	b.closing = true
 	b.ClearPending()
 
+	wasOpen := b.lb != nil && b.conn != nil && !b.conn.IsClosed()
 	err := b.releaseWireResources(ctx)
 	if err == nil {
 		err = errors.Join(err, b.releaseStoredStatement(ctx))
+		// The watcher may have closed the connection after BatchRelease.
+		// Don't attribute an earlier connection failure to this Close.
+		if wasOpen && errors.Is(err, fbconn.ErrConnClosed) {
+			err = operationerror.WithContext(err, ctx.Err())
+		}
 	}
 	if err == nil || b.conn == nil || b.conn.IsClosed() {
 		b.closed = true

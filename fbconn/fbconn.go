@@ -233,7 +233,7 @@ func ConnectConfig(ctx context.Context, config *Config) (*FbConn, error) {
 	if config.AfterConnect != nil {
 		err := config.AfterConnect(ctx, fbConn)
 		if err != nil {
-			err = withContextError(err, ctx.Err())
+			err = operationerror.WithContext(err, ctx.Err())
 			_ = fbConn.conn.Close()
 			return nil, &ConnectError{Config: config, err: fmt.Errorf("AfterConnect error: %w", err)}
 		}
@@ -993,7 +993,7 @@ connectLoop:
 		err = config.ValidateConnect(ctx, fbConn)
 		if err != nil {
 			if _, ok := err.(*NotPreferredError); !ignoreNotPreferredErr || !ok {
-				err = withContextError(err, ctx.Err())
+				err = operationerror.WithContext(err, ctx.Err())
 				_ = fbConn.conn.Close()
 				return nil, connectConfig.wrapError("ValidateConnect failed", err)
 			}
@@ -2886,12 +2886,12 @@ func (fbConn *FbConn) rollbackInternalTx(ctx context.Context, tx *FBTransaction,
 	if errors.Is(cause, err) {
 		// An argument encoder may already have reported the same deadline.
 		if deadlineBeforeRollback && !Timeout(cause) {
-			return &errTimeout{err: cause}
+			return operationerror.MarkTimeout(cause)
 		}
 		return cause
 	}
 	if deadlineBeforeRollback {
-		err = &errTimeout{err: err}
+		err = operationerror.MarkTimeout(err)
 	}
 	if action != "" {
 		err = fmt.Errorf("%s: %w", action, err)

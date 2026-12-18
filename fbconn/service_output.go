@@ -33,7 +33,7 @@ func (c *ServiceConn) copyServiceOutput(ctx context.Context, output io.Writer) e
 func (c *ServiceConn) copyServiceData(ctx context.Context, output io.Writer, item byte) (err error) {
 	// The server has accepted the action; even a failure before the first
 	// output query cannot guarantee that repeating it is safe.
-	defer func() { err = operationerror.WithRetry(withContextError(err, ctx.Err()), false) }()
+	defer func() { err = operationerror.WithRetry(operationerror.WithContext(err, ctx.Err()), false) }()
 
 	sendItems := buildServiceOutputSendItems()
 	receiveItems := []byte{item}

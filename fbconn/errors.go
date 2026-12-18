@@ -31,8 +31,7 @@ func SafeToRetry(err error) bool {
 // Timeouts from application code such as ValidateConnect, AfterConnect or a
 // service output writer count only if a nested fbconn call marked them.
 func Timeout(err error) bool {
-	var timeoutErr *errTimeout
-	return errors.As(err, &timeoutErr)
+	return operationerror.IsTimeout(err)
 }
 
 type FbError struct {
@@ -221,21 +220,6 @@ func (e *ParseConfigError) Unwrap() error {
 	return e.err
 }
 
-// withContextError preserves the original failure and retry policy. Only the
-// request's own deadline can add a timeout marker to a callback error.
-func withContextError(err, ctxErr error) error {
-	if err == nil || ctxErr == nil {
-		return err
-	}
-	if !errors.Is(err, ctxErr) {
-		err = operationerror.Join(err, ctxErr)
-	}
-	if ctxErr == context.DeadlineExceeded && !Timeout(err) {
-		return &errTimeout{err: err}
-	}
-	return err
-}
-
 // networkContextError keeps the original network failure and its retry policy
 // when the context also ends. Classify each attempt before joining failures.
 func networkContextError(ctx context.Context, err error) error {
@@ -243,10 +227,10 @@ func networkContextError(ctx context.Context, err error) error {
 		return nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return withContextError(err, ctxErr)
+		return operationerror.WithContext(err, ctxErr)
 	}
 	if isNetworkTimeout(err) && !Timeout(err) {
-		return &errTimeout{err: err}
+		return operationerror.MarkTimeout(err)
 	}
 	return err
 }
@@ -263,9 +247,9 @@ func normalizeTimeoutError(ctx context.Context, err error) error {
 			// Since the timeout was caused by a context cancellation, the actual error is context.Canceled not the timeout error.
 			return context.Canceled
 		case context.DeadlineExceeded:
-			return &errTimeout{err: ctx.Err()}
+			return operationerror.MarkTimeout(ctx.Err())
 		default:
-			return &errTimeout{err: err}
+			return operationerror.MarkTimeout(err)
 		}
 	}
 	return err
@@ -324,23 +308,6 @@ func (e *fbconnError) Unwrap() error {
 	return e.err
 }
 
-// errTimeout marks a timeout detected by fbconn.
-type errTimeout struct {
-	err error
-}
-
-func (e *errTimeout) Error() string {
-	return fmt.Sprintf("timeout: %s", e.err.Error())
-}
-
-func (e *errTimeout) SafeToRetry() bool {
-	return SafeToRetry(e.err)
-}
-
-func (e *errTimeout) Unwrap() error {
-	return e.err
-}
-
 type contextAlreadyDoneError struct {
 	err error
 }
@@ -362,7 +329,7 @@ func newContextAlreadyDoneError(ctx context.Context) error {
 	ctxErr := ctx.Err()
 	err := &contextAlreadyDoneError{err: ctxErr}
 	if ctxErr == context.DeadlineExceeded {
-		return &errTimeout{err: err}
+		return operationerror.MarkTimeout(err)
 	}
 	return err
 }

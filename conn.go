@@ -774,11 +774,7 @@ optionLoop:
 		invalidateSQL = st.Description.SQL
 		if temporary {
 			defer func() {
-				if cleanupErr := st.Deallocate(ctx); cleanupErr != nil {
-					// Exec owns the only handle that could retry this release.
-					c.die()
-					err = operationerror.Join(err, cleanupErr)
-				}
+				err = c.finishExecCleanup(ctx, err, st.Deallocate(ctx))
 			}()
 		}
 		commandTag, err = c.execPrepared(ctx, tx, st, arguments)
@@ -789,6 +785,22 @@ optionLoop:
 		err = c.fbConn.RollbackAutocommitTx(ctx, err)
 	}
 	return commandTag, err
+}
+
+// finishExecCleanup handles resources the caller cannot release again.
+func (c *Conn) finishExecCleanup(ctx context.Context, cause, cleanupErr error) error {
+	if cleanupErr == nil {
+		return cause
+	}
+	ctxErr := ctx.Err()
+	c.die()
+	err := operationerror.Join(cause, cleanupErr)
+	if ctxErr != nil && errors.Is(cleanupErr, fbconn.ErrConnClosed) {
+		// The watcher can close the connection after a successful reply.
+		// The next cleanup step then fails before it checks ctx.
+		err = operationerror.WithContext(err, ctxErr)
+	}
+	return err
 }
 
 // resolveStatement gives registered names precedence over the execution mode.

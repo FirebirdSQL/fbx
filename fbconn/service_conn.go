@@ -7,6 +7,7 @@ import (
 
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/firebirdsql/fbx/fbproto/auth"
+	"github.com/firebirdsql/fbx/internal/operationerror"
 )
 
 const defaultServiceName = "service_mgr"
@@ -72,7 +73,7 @@ func ConnectServiceConfig(ctx context.Context, config *ServiceConfig) (*ServiceC
 
 	fbConn, err := connectConfig(ctx, connectionConfig, connectTargetService)
 	if err != nil {
-		return nil, withContextError(err, ctx.Err())
+		return nil, operationerror.WithContext(err, ctx.Err())
 	}
 	return &ServiceConn{conn: fbConn}, nil
 }

@@ -146,11 +146,7 @@ func (b *batchInsert) run(ctx context.Context) (affected int64, err error) {
 	}
 	sourceRead := false
 	defer func() {
-		cleanupErr := batch.Close(ctx)
-		if cleanupErr != nil && !b.conn.IsClosed() {
-			b.conn.die()
-		}
-		err = operationerror.Join(err, cleanupErr)
+		err = b.conn.finishExecCleanup(ctx, err, batch.Close(ctx))
 		if sourceRead {
 			// Even a failed Next may advance the source. Repeating the call
 			// with the same source cannot replay the original rows reliably.
