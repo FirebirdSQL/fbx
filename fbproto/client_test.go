@@ -234,14 +234,21 @@ func TestConcurrentWriteMessageKeepsMessagesIntact(t *testing.T) {
 	}()
 	<-entered
 
+	secondStarted := make(chan struct{})
 	secondDone := make(chan error, 1)
 	go func() {
+		close(secondStarted)
 		secondDone <- client.WriteMessage(second)
 	}()
 	select {
+	case <-secondStarted:
+	case <-time.After(time.Second):
+		t.Fatal("second write goroutine did not start")
+	}
+	select {
 	case err := <-secondDone:
 		t.Fatalf("second write finished while the first was blocked: %v", err)
-	case <-time.After(50 * time.Millisecond):
+	case <-time.After(10 * time.Millisecond):
 	}
 	close(release)
 
