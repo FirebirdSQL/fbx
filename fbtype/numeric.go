@@ -121,16 +121,12 @@ func (n Numeric) Int64Value() (Int8, error) {
 // String returns the decimal representation of n, an empty string for SQL NULL,
 // or a diagnostic string when n cannot represent a Firebird NUMERIC value.
 func (n Numeric) String() string {
-	if !n.Valid {
-		return ""
-	}
-
-	buf, err := encodeNumericText(n, nil)
+	s, err := encodeNumericString(n)
 	if err != nil {
 		return fmt.Sprintf("<invalid Numeric: %v>", err)
 	}
 
-	return string(buf)
+	return s
 }
 
 // ScanScientific parses src as a decimal number, including scientific notation.
@@ -260,11 +256,11 @@ func (n Numeric) Value() (driver.Value, error) {
 		return nil, nil
 	}
 
-	buf, err := encodeNumericText(n, nil)
+	s, err := encodeNumericString(n)
 	if err != nil {
 		return nil, err
 	}
-	return string(buf), nil
+	return s, nil
 }
 
 // MarshalJSON encodes n as a JSON number or null.
@@ -273,7 +269,7 @@ func (n Numeric) MarshalJSON() ([]byte, error) {
 		return []byte("null"), nil
 	}
 
-	return encodeNumericText(n, nil)
+	return encodeNumericText(n)
 }
 
 // UnmarshalJSON decodes a JSON number, JSON string, or null into n.
@@ -313,44 +309,73 @@ func (n Numeric) numberTextBytes() []byte {
 	if n.Int == nil {
 		return []byte("0")
 	}
-	if n.Int.Sign() == 0 && n.Exp >= 0 {
-		return []byte("0")
+
+	if n.Int.Sign() == 0 {
+		if n.Exp >= 0 {
+			return []byte("0")
+		}
+
+		scale := -int(n.Exp)
+		buf := bytes.Repeat([]byte{'0'}, scale+2)
+		buf[1] = '.'
+		return buf
 	}
 
-	intStr := n.Int.String()
+	return n.formatNumber(nil)
+}
 
-	buf := &bytes.Buffer{}
+func (n Numeric) formatNumber(buf []byte) []byte {
+	signLen := max(-n.Int.Sign(), 0)
+	isInt64 := n.Int.IsInt64()
 
-	if len(intStr) > 0 && intStr[:1] == "-" {
-		intStr = intStr[1:]
-		buf.WriteByte('-')
+	// A validated int64 coefficient at a standard scale fits in 41 bytes.
+	if cap(buf) < 41 || !isInt64 || n.Exp < -maxNumericScale {
+		maxDigitCount := (n.Int.BitLen() + 2) / 3
+		var capacity int
+		if n.Exp >= 0 {
+			capacity = signLen + maxDigitCount + int(n.Exp)
+		} else {
+			scale := -int(n.Exp)
+			capacity = signLen + max(maxDigitCount+1, scale+2)
+		}
+		if capacity > cap(buf) {
+			buf = make([]byte, 0, capacity)
+		}
 	}
 
-	exp := int64(n.Exp)
-	if exp > 0 {
-		buf.WriteString(intStr)
-		for i := int64(0); i < exp; i++ {
-			buf.WriteByte('0')
-		}
-	} else if exp < 0 {
-		if int64(len(intStr)) <= -exp {
-			buf.WriteString("0.")
-			leadingZeros := -exp - int64(len(intStr))
-			for i := int64(0); i < leadingZeros; i++ {
-				buf.WriteByte('0')
-			}
-			buf.WriteString(intStr)
-		} else if int64(len(intStr)) > -exp {
-			dpPos := int64(len(intStr)) + exp
-			buf.WriteString(intStr[:dpPos])
-			buf.WriteByte('.')
-			buf.WriteString(intStr[dpPos:])
-		}
+	if isInt64 {
+		buf = strconv.AppendInt(buf, n.Int.Int64(), 10)
 	} else {
-		buf.WriteString(intStr)
+		buf = n.Int.Append(buf, 10)
 	}
 
-	return buf.Bytes()
+	if n.Exp >= 0 {
+		for range n.Exp {
+			buf = append(buf, '0')
+		}
+		return buf
+	}
+
+	scale := -int(n.Exp)
+	digitCount := len(buf) - signLen
+	if digitCount > scale {
+		pointIndex := len(buf) - scale
+		buf = append(buf, 0)
+		copy(buf[pointIndex+1:], buf[pointIndex:])
+		buf[pointIndex] = '.'
+		return buf
+	}
+
+	size := signLen + 2 + scale
+	buf = buf[:size]
+	digitsStartIndex := size - digitCount
+	copy(buf[digitsStartIndex:], buf[signLen:])
+	buf[signLen] = '0'
+	buf[signLen+1] = '.'
+	for i := signLen + 2; i < digitsStartIndex; i++ {
+		buf[i] = '0'
+	}
+	return buf
 }
 
 // NumericCodec encodes and decodes Firebird NUMERIC and DECIMAL values.
@@ -486,7 +511,7 @@ func (p encodePlanNumericCodecTextString) Encode(value any, buf []byte) ([]byte,
 	return EncodeNumericBinaryFB(buf, n, p.typeMetadata.Scale, p.typeMetadata.Length)
 }
 
-func encodeNumericText(n Numeric, buf []byte) (newBuf []byte, err error) {
+func encodeNumericText(n Numeric) (newBuf []byte, err error) {
 	if !n.Valid {
 		return nil, nil
 	}
@@ -494,9 +519,24 @@ func encodeNumericText(n Numeric, buf []byte) (newBuf []byte, err error) {
 		return nil, err
 	}
 
-	buf = append(buf, n.numberTextBytes()...)
+	return n.numberTextBytes(), nil
+}
 
-	return buf, nil
+func encodeNumericString(n Numeric) (string, error) {
+	if !n.Valid {
+		return "", nil
+	}
+	if err := validateNumericRepresentable(n); err != nil {
+		return "", err
+	}
+
+	if n.Int == nil || (n.Int.Sign() == 0 && n.Exp >= 0) {
+		return "0", nil
+	}
+
+	// Allow for 41 bytes of signed INT128 text plus the digit estimate's margin.
+	var buf [48]byte
+	return string(n.formatNumber(buf[:0])), nil
 }
 
 // PlanScan returns a scan plan for supported Firebird NUMERIC and DECIMAL target values.
@@ -707,12 +747,12 @@ func (p scanPlanBinaryNumericToTextScanner) Scan(src []byte, dst any) error {
 		return err
 	}
 
-	sbuf, err := encodeNumericText(n, nil)
+	s, err := encodeNumericString(n)
 	if err != nil {
 		return err
 	}
 
-	return scanner.ScanText(Text{String: string(sbuf), Valid: true})
+	return scanner.ScanText(Text{String: s, Valid: true})
 }
 
 type scanPlanBinaryNumericToString struct {
@@ -750,16 +790,7 @@ func (c NumericCodec) DecodeDatabaseSQLValue(m *Map, typeMetadata TypeMetadata, 
 		return nil, err
 	}
 
-	if !n.Valid {
-		return nil, nil
-	}
-
-	buf, err := encodeNumericText(n, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	return string(buf), nil
+	return n.Value()
 }
 
 // DecodeValue decodes src into the default Go value for Firebird NUMERIC and DECIMAL.
@@ -1133,6 +1164,17 @@ func validateNumericRepresentable(n Numeric) error {
 		if n.Exp < -maxNumericScale || n.Exp > maxNumericScale {
 			return fmt.Errorf("numeric exponent %d is outside the supported Firebird range", n.Exp)
 		}
+		return nil
+	}
+
+	// Only -2^127 fits in signed INT128 with a 128-bit magnitude.
+	if n.Exp >= -maxNumericScale && n.Exp <= 0 &&
+		(n.Int.BitLen() < 128 || n.Int.Cmp(int128Min) == 0) {
+		return nil
+	}
+
+	// Even 2^63 * 10^19 is less than 2^127.
+	if n.Exp > 0 && n.Exp <= 19 && n.Int.IsInt64() {
 		return nil
 	}
 
