@@ -52,21 +52,21 @@ func TestDataAcceptChallengeWithoutKeysSendsAttachWithSpecificAuthData(t *testin
 	result := runAuthNegotiationProbe(t, fbproto.Op_accept_data)
 
 	require.Equal(t, fbproto.Op_attach, result.opcode)
-	require.True(t, result.hasSpecificAuthData)
+	require.Contains(t, readProbeDPB(t, result.dpb), byte(fbproto.Isc_dpb_specific_auth_data))
 }
 
 func TestCondAcceptChallengeWithoutKeysSendsContAuth(t *testing.T) {
 	result := runAuthNegotiationProbe(t, fbproto.Op_cond_accept)
 
 	require.Equal(t, fbproto.Op_cont_auth, result.opcode)
-	require.False(t, result.hasSpecificAuthData)
+	require.Nil(t, result.dpb)
 }
 
 func TestAcceptSendsAttachWithInitialSpecificAuthData(t *testing.T) {
 	result := runAuthNegotiationProbe(t, fbproto.Op_accept)
 
 	require.Equal(t, fbproto.Op_attach, result.opcode)
-	require.True(t, result.hasSpecificAuthData)
+	require.Contains(t, readProbeDPB(t, result.dpb), byte(fbproto.Isc_dpb_specific_auth_data))
 }
 
 func TestCompressionNegotiationControlsFollowingRequestEncoding(t *testing.T) {
@@ -108,21 +108,25 @@ func TestCompressionNegotiationControlsFollowingRequestEncoding(t *testing.T) {
 }
 
 func TestCondAcceptPluginSwitchWithoutChallengeSendsContAuth(t *testing.T) {
-	result := runAuthNegotiationProbeWithOptions(t, fbproto.Op_cond_accept, []string{"Srp", "Srp256"}, nil)
+	config, err := ParseConfig("firebird://sysdba:masterkey@localhost:3050/employee")
+	require.NoError(t, err)
+	config.AuthPluginList = []string{"Srp", "Srp256"}
+
+	result := runAuthNegotiationProbeWithConfig(t, config, fbproto.Op_cond_accept, nil)
 
 	require.Equal(t, fbproto.Op_cont_auth, result.opcode)
-	require.False(t, result.hasSpecificAuthData)
+	require.Nil(t, result.dpb)
 	require.Equal(t, "Srp256", result.authPluginName)
 	require.Equal(t, "Srp,Srp256", result.authPluginList)
 	require.NotEmpty(t, result.authData)
-	_, err := hex.DecodeString(string(result.authData))
+	_, err = hex.DecodeString(string(result.authData))
 	require.NoError(t, err)
 	require.Empty(t, result.authKeys)
 }
 
 type authNegotiationProbeResult struct {
 	opcode                int
-	hasSpecificAuthData   bool
+	dpb                   []byte
 	compressionAdvertised bool
 	authPluginName        string
 	authPluginList        string
@@ -132,29 +136,29 @@ type authNegotiationProbeResult struct {
 }
 
 func runAuthNegotiationProbe(t *testing.T, acceptOpcode int) authNegotiationProbeResult {
-	return runAuthNegotiationProbeWithOptions(t, acceptOpcode, nil, probeSrpServerData())
+	t.Helper()
+
+	config, err := ParseConfig("firebird://sysdba:masterkey@localhost:3050/employee")
+	require.NoError(t, err)
+	return runAuthNegotiationProbeWithConfig(t, config, acceptOpcode, probeSrpServerData())
 }
 
-func runAuthNegotiationProbeWithOptions(
+func runAuthNegotiationProbeWithConfig(
 	t *testing.T,
+	config *Config,
 	acceptOpcode int,
-	authPluginList []string,
 	serverData []byte,
 ) authNegotiationProbeResult {
 	t.Helper()
 
 	clientConn, serverConn := net.Pipe()
+	defer func() { _ = clientConn.Close() }()
 	resultCh := make(chan authNegotiationProbeResult, 1)
 	go func() {
 		defer func() { _ = serverConn.Close() }()
 		resultCh <- runAuthNegotiationProbeServer(serverConn, acceptOpcode, serverData)
 	}()
 
-	config, err := ParseConfig("firebird://sysdba:masterkey@mock/employee")
-	require.NoError(t, err)
-	if authPluginList != nil {
-		config.AuthPluginList = authPluginList
-	}
 	config.LookupFunc = func(context.Context, string) ([]string, error) {
 		return []string{"127.0.0.1"}, nil
 	}
@@ -201,12 +205,12 @@ func runAuthNegotiationProbeServer(conn net.Conn, acceptOpcode int, serverData [
 	}
 	result := authNegotiationProbeResult{opcode: opcode}
 	switch opcode {
-	case fbproto.Op_attach:
+	case fbproto.Op_attach, fbproto.Op_create:
 		dpb, err := readProbeAttachDPB(r, encoding)
 		if err != nil {
 			return authNegotiationProbeResult{err: err}
 		}
-		result.hasSpecificAuthData = probeDPBHasTag(dpb, fbproto.Isc_dpb_specific_auth_data)
+		result.dpb = dpb
 	case fbproto.Op_cont_auth:
 		msg := &fbproto.OpContAuth{Encoding: encoding}
 		if err := msg.Read(r); err != nil {
@@ -383,26 +387,21 @@ func probeSrpServerData() []byte {
 	return data
 }
 
-func probeDPBHasTag(dpb []byte, tag byte) bool {
-	if len(dpb) == 0 || dpb[0] != fbproto.Isc_dpb_version2 {
-		return false
-	}
+func readProbeDPB(t *testing.T, dpb []byte) map[byte][]byte {
+	t.Helper()
 
-	for offset := 1; offset < len(dpb); {
-		currentTag := dpb[offset]
-		offset++
-		if currentTag == tag {
-			return true
-		}
-		if offset+4 > len(dpb) {
-			return false
-		}
-		length := int(binary.LittleEndian.Uint32(dpb[offset : offset+4]))
-		offset += 4
-		if offset+length > len(dpb) {
-			return false
-		}
-		offset += length
+	require.NotEmpty(t, dpb)
+	require.Equal(t, byte(fbproto.Isc_dpb_version2), dpb[0])
+	params := make(map[byte][]byte)
+	for buf := dpb[1:]; len(buf) > 0; {
+		require.GreaterOrEqual(t, len(buf), 5)
+		tag := buf[0]
+		require.NotContains(t, params, tag)
+		length := binary.LittleEndian.Uint32(buf[1:5])
+		buf = buf[5:]
+		require.LessOrEqual(t, uint64(length), uint64(len(buf)), "DPB tag %d", tag)
+		params[tag] = buf[:length]
+		buf = buf[length:]
 	}
-	return false
+	return params
 }

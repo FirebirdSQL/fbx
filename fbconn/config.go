@@ -50,7 +50,14 @@ type Config struct {
 	Encoding        string
 	// Stores the character set that should be passed when creating the database.
 	// Default value is UTF8.
-	SetDbCharset               string
+	SetDbCharset string
+	// DPB is an optional version 2 database parameter block. When attaching
+	// to or creating a database, the driver uses values from [Config] fields
+	// and [Config.AdditionalParams] in preference to matching tags in DPB.
+	// This includes driver defaults and explicitly supplied zero or false
+	// values. Setting nolinger or no_garbage_collect to false removes the tag.
+	// If the configuration supplies no value for a tag, the driver sends
+	// the value from DPB. The original buffer is left unchanged.
 	DPB                        []byte
 	ClientVersion              string
 	DefaultTransactionReadOnly bool
@@ -80,8 +87,10 @@ type Config struct {
 	// when a context passed to a FbConn method is canceled.
 	BuildContextWatcherHandler func(*FbConn) ctxwatch.Handler
 
-	// AdditionalParams contains parameters to set on connection as session default values (e.g. search_path or timezone)
-	// and high-level modules parameters (e.g. pool_max_conns or default_query_exec_mode)
+	// AdditionalParams contains database parameters for which a zero value
+	// and the complete absence of a value are distinct such as search_path,
+	// timezone and num_buffers, and settings for higher-level packages such
+	// as pool_max_conns and default_query_exec_mode.
 	AdditionalParams map[string]string
 
 	Fallbacks []*FallbackConfig
@@ -282,8 +291,18 @@ var availableParams = map[string]bool{
 	"set_db_charset":                false,
 	"default_transaction_isolation": false,
 	// Parameters for which the explicitly specified empty value differs from the unspecified value
-	"search_path": true,
-	"timezone":    true,
+	"search_path":            true,
+	"timezone":               true,
+	"num_buffers":            true,
+	"force_write":            true,
+	"overwrite":              true,
+	"dummy_packet_interval":  true,
+	"set_page_buffers":       true,
+	"no_db_triggers":         true,
+	"nolinger":               true,
+	"parallel_workers":       true,
+	"no_garbage_collect":     true,
+	"server_connect_timeout": true,
 	// fbx.Config Parameters
 	"default_query_exec_mode":   true,
 	"statement_cache_capacity":  true,
@@ -336,12 +355,31 @@ var availableParams = map[string]bool{
 //     Only used when creating a database. When both page_size and the page size
 //     tag in [Config.DPB] are omitted, the server uses its default page size.
 //
+//   - set_page_buffers: database page cache size in pages, either 0 or an
+//     integer from 50 to 2147483646. Only used when creating a database.
+//     Zero uses the server's default cache size.
+//
+//   - force_write: boolean. Only used when creating a database. Set to true
+//     for synchronous writes or false for asynchronous writes.
+//
+//   - overwrite: boolean. Only used when creating a database. If true, allow
+//     the new database to replace an existing one, destroying its contents.
+//
+//   - num_buffers: requested page cache size for this connection, in pages,
+//     from 25 to 2147483647.
+//
 //   - user: database username.
 //
 //   - password: database user password.
 //
 //   - connect_timeout: non-negative integer number of seconds, from 0 to 9223372036 (default 0).
 //     Zero adds no connection timeout; the caller's context still applies.
+//
+//   - server_connect_timeout: connection timeout sent to the server in seconds,
+//     from 0 to 2147483647. The driver's connect_timeout applies independently.
+//
+//   - dummy_packet_interval: requested interval between dummy packets on an
+//     idle connection in seconds, from 0 to 2147483647.
 //
 //   - auth_plugin_list: ordered list of authentication plugins, separated by commas,
 //     semicolons, or whitespace (default Srp256,Srp,Srp224,Srp384,Srp512,Legacy_Auth).
@@ -408,6 +446,19 @@ var availableParams = map[string]bool{
 //     These replication checks require replication to be configured on the server.
 //     read-only and read-write check the current transaction's access mode; they do not change it.
 //     any disables the attribute check.
+//
+//   - parallel_workers: requested number of workers for parallel operations,
+//     from 0 to 64. The server may limit this to its MaxParallelWorkers setting.
+//
+//   - no_db_triggers: boolean. If true, disable database triggers for this
+//     connection. Attaching with this option requires permission to ignore
+//     database triggers.
+//
+//   - nolinger: boolean. If true, skip the database's LINGER delay when
+//     the last connection closes.
+//
+//   - no_garbage_collect: boolean. If true, disable garbage collection by
+//     this connection.
 //
 //   - role: SQL role requested for the connection.
 //
@@ -1007,4 +1058,63 @@ var errInvalidPageSize = fmt.Errorf("only the following values are accepted: %v"
 
 func isValidPageSize(size int) bool {
 	return slices.Contains(validPageSizeValues, size)
+}
+
+func validateConfig(config *Config) error {
+	if config.CreateDatabase {
+		if !isValidPageSize(config.PageSize) && config.PageSize != 0 {
+			return errInvalidPageSize
+		}
+		_, err := fbproto.NewEncoding(config.SetDbCharset)
+		if err != nil {
+			return fmt.Errorf("set_db_charset error %w", err)
+		}
+		if s, ok := config.AdditionalParams["set_page_buffers"]; ok {
+			value, err := strconv.ParseInt(s, 10, 32)
+			if err != nil {
+				return fmt.Errorf("set_page_buffers error %w", err)
+			}
+			if value != 0 && (value < 50 || value == math.MaxInt32) {
+				return errors.New("set_page_buffers must be 0 or in range 50..2147483646")
+			}
+		}
+	}
+
+	if s, ok := config.AdditionalParams["num_buffers"]; ok {
+		value, err := strconv.ParseInt(s, 10, 32)
+		if err != nil {
+			return fmt.Errorf("num_buffers error %w", err)
+		}
+		if value < 25 {
+			return errors.New("num_buffers must be in range 25..2147483647")
+		}
+	}
+	if s, ok := config.AdditionalParams["server_connect_timeout"]; ok {
+		value, err := strconv.ParseInt(s, 10, 32)
+		if err != nil {
+			return fmt.Errorf("server_connect_timeout error %w", err)
+		}
+		if value < 0 {
+			return errors.New("server_connect_timeout must not be negative")
+		}
+	}
+	if s, ok := config.AdditionalParams["dummy_packet_interval"]; ok {
+		value, err := strconv.ParseInt(s, 10, 32)
+		if err != nil {
+			return fmt.Errorf("dummy_packet_interval error %w", err)
+		}
+		if value < 0 {
+			return errors.New("dummy_packet_interval must not be negative")
+		}
+	}
+	if s, ok := config.AdditionalParams["parallel_workers"]; ok {
+		value, err := strconv.ParseInt(s, 10, 32)
+		if err != nil {
+			return fmt.Errorf("parallel_workers error %w", err)
+		}
+		if value < 0 || value > 64 {
+			return errors.New("parallel_workers must be in range 0..64")
+		}
+	}
+	return nil
 }
