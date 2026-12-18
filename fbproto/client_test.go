@@ -5,11 +5,280 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sync"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+type benchmarkStreamCodec struct {
+	encryptCalls int
+}
+
+func (c *benchmarkStreamCodec) Encrypt(dst, src []byte) {
+	c.encryptCalls++
+	for i := range src {
+		dst[i] = src[i] ^ 0xA5
+	}
+}
+
+func (*benchmarkStreamCodec) Decrypt(dst, src []byte) {
+	for i := range src {
+		dst[i] = src[i] ^ 0xA5
+	}
+}
+
+func BenchmarkClientWriteMessage(b *testing.B) {
+	enc, err := NewEncoding("UTF8")
+	if err != nil {
+		b.Fatal(err)
+	}
+	client := NewClient(bytes.NewReader(nil), io.Discard, enc)
+	codec := &benchmarkStreamCodec{}
+	client.SetCodec("benchmark", codec)
+	msg := &OpExecute{
+		Kind:              Op_execute,
+		StatementHandle:   1,
+		TransactionHandle: 2,
+		SQLDataBlr:        []byte{1, 2, 3, 4, 5, 6, 7, 8},
+		ProtocolFeatures: ProtocolFeatures{
+			OpExecuteHaveTimeout:        true,
+			OpExecuteHaveCursorFlags:    true,
+			OpExecuteHaveBlobInlineSize: true,
+		},
+		Timeout:        30,
+		CursorFlags:    3,
+		InlineBlobSize: 64,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := client.WriteMessage(msg); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(codec.encryptCalls)/float64(b.N), "encrypts/op")
+}
+
+type recordingStreamCodec struct {
+	calls    int
+	chunkLen []int
+}
+
+func (c *recordingStreamCodec) Encrypt(dst, src []byte) {
+	c.calls++
+	c.chunkLen = append(c.chunkLen, len(src))
+	for i := range src {
+		dst[i] = src[i] ^ 0xA5
+	}
+}
+
+func (*recordingStreamCodec) Decrypt(dst, src []byte) {
+	for i := range src {
+		dst[i] = src[i] ^ 0xA5
+	}
+}
+
+func TestClientWriteMessageBuffersFieldsBeforeEncryption(t *testing.T) {
+	enc, err := NewEncoding("UTF8")
+	require.NoError(t, err)
+	var output bytes.Buffer
+	client := NewClient(bytes.NewReader(nil), &output, enc)
+	codec := &recordingStreamCodec{}
+	client.SetCodec("test", codec)
+	msg := &OpExecute{
+		Kind:              Op_execute,
+		StatementHandle:   1,
+		TransactionHandle: 2,
+		SQLDataBlr:        []byte{1, 2, 3, 4, 5, 6, 7, 8},
+		ProtocolFeatures: ProtocolFeatures{
+			OpExecuteHaveTimeout:        true,
+			OpExecuteHaveCursorFlags:    true,
+			OpExecuteHaveBlobInlineSize: true,
+		},
+		Timeout:        30,
+		CursorFlags:    3,
+		InlineBlobSize: 64,
+	}
+	var plain bytes.Buffer
+	require.NoError(t, msg.Write(NewXDRWriter(&plain)))
+
+	require.NoError(t, client.WriteMessage(msg))
+	require.Equal(t, 1, codec.calls)
+	require.Equal(t, encryptBytes(plain.Bytes()), output.Bytes())
+}
+
+func TestClientWriteMessageBoundsEncryptionChunks(t *testing.T) {
+	enc, err := NewEncoding("UTF8")
+	require.NoError(t, err)
+	var output bytes.Buffer
+	client := NewClient(bytes.NewReader(nil), &output, enc)
+	codec := &recordingStreamCodec{}
+	client.SetCodec("test", codec)
+	sliceLen := cryptoChunkSize * 2
+	msg := &OpPutSlice{
+		TransactionHandle: 1,
+		ArrayHandle:       2,
+		SliceLength:       sliceLen,
+		SliceDescriptor:   []byte{1, 2, 3, 4},
+		Slice:             bytes.Repeat([]byte{0x5A}, sliceLen),
+	}
+	var plain bytes.Buffer
+	require.NoError(t, msg.Write(NewXDRWriter(&plain)))
+
+	require.NoError(t, client.WriteMessage(msg))
+	require.Greater(t, codec.calls, 1)
+	for _, chunkLen := range codec.chunkLen {
+		require.LessOrEqual(t, chunkLen, cryptoChunkSize)
+	}
+	require.Equal(t, encryptBytes(plain.Bytes()), output.Bytes())
+}
+
+type failingClientMessage struct{}
+
+func (failingClientMessage) Write(x *XDRWriter) error {
+	if err := x.WriteInt32(0x12345678); err != nil {
+		return err
+	}
+	return io.ErrUnexpectedEOF
+}
+
+func TestClientWriteMessageDiscardsBufferedBytesAfterMessageError(t *testing.T) {
+	var output bytes.Buffer
+	client := NewClient(bytes.NewReader(nil), &output, nil)
+	require.ErrorIs(t, client.WriteMessage(failingClientMessage{}), io.ErrUnexpectedEOF)
+	require.NoError(t, client.WriteMessage(&OpPing{}))
+
+	var want bytes.Buffer
+	require.NoError(t, (&OpPing{}).Write(NewXDRWriter(&want)))
+	require.Equal(t, want.Bytes(), output.Bytes())
+}
+
+type failOnceWriter struct {
+	inner *bytes.Buffer
+	armed bool
+}
+
+func (w *failOnceWriter) Write(p []byte) (int, error) {
+	if w.armed {
+		w.armed = false
+		return 0, io.ErrClosedPipe
+	}
+	return w.inner.Write(p)
+}
+
+func TestClientWriteMessageResetsMsgBufAfterFlushError(t *testing.T) {
+	var output bytes.Buffer
+	transport := &failOnceWriter{inner: &output, armed: true}
+	client := NewClient(bytes.NewReader(nil), transport, nil)
+	msg := &OpExecute{
+		Kind:              Op_execute,
+		StatementHandle:   1,
+		TransactionHandle: 2,
+		SQLDataBlr:        []byte{1, 2, 3, 4},
+	}
+	require.ErrorIs(t, client.WriteMessage(msg), io.ErrClosedPipe)
+	require.Empty(t, output.Bytes())
+	require.NoError(t, client.WriteMessage(&OpPing{}))
+
+	var want bytes.Buffer
+	require.NoError(t, (&OpPing{}).Write(NewXDRWriter(&want)))
+	require.Equal(t, want.Bytes(), output.Bytes())
+}
+
+type writeCounter struct {
+	writes int
+	max    int
+}
+
+func (w *writeCounter) Write(p []byte) (int, error) {
+	w.writes++
+	if len(p) > w.max {
+		w.max = len(p)
+	}
+	return len(p), nil
+}
+
+func TestConcurrentWriteMessageKeepsMessagesIntact(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	var mu sync.Mutex
+	var output bytes.Buffer
+	writer := writerFunc(func(p []byte) (int, error) {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+		mu.Lock()
+		defer mu.Unlock()
+		return output.Write(p)
+	})
+	client := NewClient(bytes.NewReader(nil), writer, nil)
+	slice := bytes.Repeat([]byte{0x5A}, 8192)
+	first := &OpPutSlice{
+		TransactionHandle: 1,
+		ArrayHandle:       2,
+		SliceLength:       len(slice),
+		SliceDescriptor:   []byte{1, 2, 3, 4},
+		Slice:             slice,
+	}
+	second := &OpPing{}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- client.WriteMessage(first)
+	}()
+	<-entered
+
+	secondStarted := make(chan struct{})
+	secondDone := make(chan error, 1)
+	go func() {
+		close(secondStarted)
+		secondDone <- client.WriteMessage(second)
+	}()
+	select {
+	case <-secondStarted:
+	case <-time.After(time.Second):
+		t.Fatal("second write goroutine did not start")
+	}
+	select {
+	case err := <-secondDone:
+		t.Fatalf("second write finished while the first was blocked: %v", err)
+	case <-time.After(10 * time.Millisecond):
+	}
+	close(release)
+
+	require.NoError(t, <-firstDone)
+	require.NoError(t, <-secondDone)
+
+	var want bytes.Buffer
+	require.NoError(t, first.Write(NewXDRWriter(&want)))
+	require.NoError(t, second.Write(NewXDRWriter(&want)))
+	require.Equal(t, want.Bytes(), output.Bytes())
+}
+
+func TestClientWriteKeepsBufferIntact(t *testing.T) {
+	var output writeCounter
+	client := NewClient(bytes.NewReader(nil), &output, nil)
+	payload := bytes.Repeat([]byte{0x5A}, 8192)
+	n, err := client.Write(payload)
+	require.NoError(t, err)
+	require.Equal(t, len(payload), n)
+	require.Equal(t, 1, output.writes)
+	require.Equal(t, len(payload), output.max)
+}
+
+func encryptBytes(plain []byte) []byte {
+	encrypted := make([]byte, len(plain))
+	for i, b := range plain {
+		encrypted[i] = b ^ 0xA5
+	}
+	return encrypted
+}
 
 func TestXDRReaderSkipBytes(t *testing.T) {
 	for _, size := range []int{1, 3, 4096, 8195} {

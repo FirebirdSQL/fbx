@@ -1,15 +1,19 @@
 package fbproto
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"io"
+	"sync"
 )
 
 type Client struct {
 	Encoding          *Encoding
 	reader            io.Reader
 	writer            io.Writer
+	msgMu             sync.Mutex
+	msgBuf            *bufio.Writer
 	plugin            string
 	codec             StreamCodec
 	compression       *compressionStream
@@ -52,8 +56,9 @@ func NewClient(r io.Reader, w io.Writer, encoding *Encoding) *Client {
 	c := Client{}
 	c.reader = r
 	c.writer = w
+	c.msgBuf = bufio.NewWriterSize(&c, messageBufferSize)
 	c.xdrReader = NewXDRReader(&c)
-	c.xdrWriter = NewXDRWriter(&c)
+	c.xdrWriter = NewXDRWriter(c.msgBuf)
 	c.compression = newCompressionStream(c.readTransport, c.writeTransport, c.flushTransport)
 	c.Encoding = encoding
 	c.reusable.condAccept.Encoding = encoding
@@ -233,8 +238,19 @@ func (c *Client) writeTransport(buf []byte) (n int, err error) {
 }
 
 func (c *Client) WriteMessage(msg ClientMessage) error {
+	// msgBuf is shared by every WriteMessage call. Array slice writes, event messages,
+	// and op_cancel do not all run under fbConn.writeMu, so concurrent use of
+	// bufio.Writer could race and emit the same bytes twice.
+	c.msgMu.Lock()
+	defer c.msgMu.Unlock()
+
 	err := msg.Write(c.xdrWriter)
 	if err != nil {
+		c.msgBuf.Reset(c)
+		return err
+	}
+	if err := c.msgBuf.Flush(); err != nil {
+		c.msgBuf.Reset(c)
 		return err
 	}
 
@@ -406,7 +422,10 @@ func (c *Client) Untrace() {
 	c.tracer = nil
 }
 
-const cryptoChunkSize = 16 * 1024
+const (
+	messageBufferSize = 4096
+	cryptoChunkSize   = 16 * 1024
+)
 
 func (c *Client) ReadSlice(datatype uint32, length int) (ServerMessage, error) {
 	opcode, err := c.xdrReader.ReadInt32()
