@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"compress/zlib"
+	"hash/adler32"
 	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -125,8 +127,9 @@ func (r *blockingCompressionReader) release() {
 }
 
 type xorStreamCodec struct {
-	key []byte
-	pos int
+	key          []byte
+	pos          int
+	decryptCalls int
 }
 
 func (c *xorStreamCodec) Encrypt(dst, src []byte) {
@@ -134,6 +137,7 @@ func (c *xorStreamCodec) Encrypt(dst, src []byte) {
 }
 
 func (c *xorStreamCodec) Decrypt(dst, src []byte) {
+	c.decryptCalls++
 	c.apply(dst, src)
 }
 
@@ -149,6 +153,9 @@ func TestEnableCompressionDoesNotReadTransport(t *testing.T) {
 
 	require.NoError(t, client.EnableCompression())
 	require.True(t, client.CompressionEnabled())
+	n, err := client.Read(nil)
+	require.NoError(t, err)
+	require.Zero(t, n)
 }
 
 func TestCompressionRoundTripAcrossFlushes(t *testing.T) {
@@ -238,6 +245,101 @@ func TestCompressionPreservesStreamAcrossEncryptionAndRebind(t *testing.T) {
 	require.Equal(t, afterCrypt, gotAfter)
 }
 
+func TestRebindBeforeZlibChecksum(t *testing.T) {
+	payload := []byte{0, 0, 0, 42, 0, 0, 0, 123}
+	var wire bytes.Buffer
+	w := zlib.NewWriter(&wire)
+	_, err := w.Write(payload)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+
+	cut := wire.Len() - 2 // Two of the four checksum bytes are still on the old transport.
+	old := func() *bytes.Reader { return bytes.NewReader(wire.Bytes()[:cut]) }
+	tail := wire.Bytes()[cut:]
+	for _, tt := range []struct {
+		name string
+		src  io.Reader
+		tail []byte
+		err  error
+	}{
+		{"split", old(), tail, nil},
+		{"data with EOF", iotest.DataErrReader(old()), tail, nil},
+		{"wrong checksum", old(), []byte{tail[0] ^ 1, tail[1]}, zlib.ErrChecksum},
+		{"truncated checksum", old(), tail[:1], io.ErrUnexpectedEOF},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Both transports have the same non-comparable reader type.
+			c := NewClient(readerFunc(tt.src.Read), io.Discard, nil)
+			require.NoError(t, c.EnableCompression())
+			c.BufferReads()
+			word, err := c.xdrReader.ReadInt32()
+			require.NoError(t, err)
+			require.Equal(t, 42, word)
+			c.Rebind(readerFunc(bytes.NewReader(tt.tail).Read), io.Discard)
+			data, err := io.ReadAll(c)
+			require.Equal(t, payload[4:], data)
+			require.ErrorIs(t, err, tt.err)
+			require.ErrorIs(t, c.CloseCompression(), tt.err)
+		})
+	}
+}
+
+func TestCompressedReadCompletesBlockWithTimeout(t *testing.T) {
+	block := bytes.Repeat([]byte{0x71}, 12<<10)
+	var wire bytes.Buffer
+	w, err := zlib.NewWriterLevel(&wire, zlib.NoCompression)
+	require.NoError(t, err)
+	_, err = w.Write(block)
+	require.NoError(t, err)
+	require.NoError(t, w.Flush())
+	_, err = w.Write([]byte{0, 0, 0, 42})
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+
+	offset := bytes.Index(wire.Bytes(), block)
+	require.NotEqual(t, -1, offset)
+	cut := offset + len(block)
+	first, next := bytes.NewReader(wire.Bytes()[:cut]), bytes.NewReader(wire.Bytes()[cut:])
+	c := NewClient(readerFunc(func(p []byte) (int, error) {
+		if first.Len() == 0 {
+			return next.Read(p)
+		}
+		n, err := first.Read(p)
+		if first.Len() == 0 {
+			err = iotest.ErrTimeout
+		}
+		return n, err
+	}), io.Discard, nil)
+	require.NoError(t, c.EnableCompression())
+	c.BufferReads()
+	got := make([]byte, len(block))
+	_, err = io.ReadFull(c, got)
+	require.NoError(t, err)
+	require.Equal(t, block, got)
+	word, err := c.xdrReader.ReadInt32()
+	require.NoError(t, err)
+	require.Equal(t, 42, word)
+	require.NoError(t, c.CloseCompression())
+}
+
+func TestCompressedStreamRejectsInvalidHeader(t *testing.T) {
+	for _, tt := range []struct {
+		header []byte
+		err    error
+	}{
+		{[]byte{0x78}, io.ErrUnexpectedEOF},
+		{[]byte{0x78, 0}, zlib.ErrHeader},
+		{[]byte{0x78, 0x20}, io.ErrUnexpectedEOF},
+		{[]byte{0x78, 0x20, 0, 0, 0, 2}, zlib.ErrDictionary},
+	} {
+		c := NewClient(bytes.NewReader(tt.header), io.Discard, nil)
+		require.NoError(t, c.EnableCompression())
+		_, err := c.xdrReader.ReadInt32()
+		require.ErrorIs(t, err, tt.err, "header %x", tt.header)
+		require.NoError(t, c.CloseCompression())
+	}
+}
+
 func TestCompressionDoesNotEmitEmptyFlushAcrossEncryptionBoundary(t *testing.T) {
 	var wire bytes.Buffer
 	client := NewClient(nil, &wire, nil)
@@ -290,16 +392,18 @@ func TestClosedCompressionDoesNotUseUncompressedTransport(t *testing.T) {
 func TestCloseCompressionDefersReaderCloseUntilReadCompletes(t *testing.T) {
 	client := NewClient(bytes.NewReader(nil), io.Discard, nil)
 	require.NoError(t, client.EnableCompression())
+	client.BufferReads()
 
 	blockingReader := newBlockingCompressionReader()
 	defer blockingReader.release()
 	client.compression.stateMu.Lock()
-	client.compression.decompressor = blockingReader
+	client.compression.decompressor = &zlibReader{inflater: blockingReader, checksum: adler32.New()}
 	client.compression.stateMu.Unlock()
 
+	var dst [1]byte
 	readDone := make(chan error, 1)
 	go func() {
-		_, err := client.Read(make([]byte, 1))
+		_, err := client.Read(dst[:])
 		readDone <- err
 	}()
 
@@ -350,12 +454,6 @@ func TestCloseCompressionDefersReaderCloseUntilReadCompletes(t *testing.T) {
 	}
 
 	blockingReader.release()
-	select {
-	case err := <-readDone:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("compressed read did not finish")
-	}
 
 	select {
 	case <-blockingReader.closeCalled:
@@ -369,6 +467,13 @@ func TestCloseCompressionDefersReaderCloseUntilReadCompletes(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("WaitForCompressionRead did not return after the read completed")
 		}
+	}
+	require.Equal(t, byte(1), dst[0]) // Wait must cover the copy into the caller's buffer.
+	select {
+	case err := <-readDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("compressed read did not finish")
 	}
 	require.False(t, closedBeforeReadCompleted)
 	require.False(t, blockingReader.closedDuringRead.Load())

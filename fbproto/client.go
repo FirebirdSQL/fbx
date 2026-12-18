@@ -69,9 +69,17 @@ func (c *Client) LazyCounter() int {
 	return c.lazyCounter
 }
 
-// Rebind replaces the underlying reader and writer while preserving codec, lazyCounter,
-// Encoding and all other Client state.
+// Rebind replaces the underlying reader and writer. It preserves unread decoded
+// bytes, the active codec, and the compression stream, including non-EOF errors
+// already buffered by the inflater. Call it between operations.
 func (c *Client) Rebind(r io.Reader, w io.Writer) {
+	if s := c.compression; s != nil {
+		s.stateMu.Lock()
+		if s.decoded != nil && !s.enabled {
+			s.decoded.bindRaw(r)
+		}
+		s.stateMu.Unlock()
+	}
 	c.reader = r
 	c.writer = w
 }
