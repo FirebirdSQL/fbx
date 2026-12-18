@@ -80,6 +80,19 @@ func TestInterruptedSQLRequestWrite(t *testing.T) {
 		{"ExecParamsTx_prepare", fbproto.Op_allocate_statement, func(conn *FbConn, tx *FBTransaction, ctx context.Context) error {
 			return conn.ExecParamsTx(ctx, tx, sql, nil).Read().Err
 		}},
+		{"FreeStatement/prepare", fbproto.Op_free_statement, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
+			if err := conn.lock(); err != nil {
+				return err
+			}
+			defer conn.unlock()
+			conn.contextWatcher.Watch(ctx)
+			defer conn.contextWatcher.Unwatch()
+			return conn.freeStatementHandleLocked(ctx, 42)
+		}},
+		{"FreeStatement/deallocate", fbproto.Op_free_statement, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
+			st := &Statement{conn: conn, Description: &StatementDescription{StatementHandle: 42}}
+			return st.Deallocate(ctx)
+		}},
 		{"ExecImmediate_start_transaction", fbproto.Op_transaction, func(conn *FbConn, _ *FBTransaction, ctx context.Context) error {
 			return conn.ExecImmediate(ctx, sql)
 		}},
@@ -128,6 +141,22 @@ func TestInterruptedSQLRequestWrite(t *testing.T) {
 			return err
 		}},
 	} {
+		if op.opcode == fbproto.Op_free_statement {
+			t.Run(op.name+"/retryable transport error", func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				writeErr := &fbconnError{err: os.ErrDeadlineExceeded, safeToRetry: true}
+				conn := newDetachTestConn(&prepareCleanupTestConn{cancelOnWrite: cancel, writeErr: writeErr})
+
+				err := op.run(conn, nil, ctx)
+				require.ErrorIs(t, err, writeErr)
+				require.ErrorIs(t, err, context.Canceled)
+				require.False(t, Timeout(err))
+				require.False(t, SafeToRetry(err))
+				require.True(t, conn.IsClosed())
+				waitCleanupDone(t, conn)
+			})
+		}
 		for _, cause := range []error{context.Canceled, context.DeadlineExceeded, os.ErrDeadlineExceeded} {
 			t.Run(op.name+"/"+cause.Error(), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
@@ -166,6 +195,9 @@ func TestInterruptedSQLRequestWrite(t *testing.T) {
 					select {
 					case err := <-done:
 						require.ErrorIs(t, err, cause)
+						if op.opcode == fbproto.Op_free_statement {
+							require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+						}
 						require.Equal(t, cause != context.Canceled, Timeout(err))
 						require.False(t, SafeToRetry(err))
 						require.True(t, conn.IsClosed())

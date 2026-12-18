@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/firebirdsql/fbx/fbproto"
+	"github.com/firebirdsql/fbx/internal/operationerror"
 )
 
 const (
@@ -477,8 +478,9 @@ func (st *Statement) internalClose(ctx context.Context, closeOption int) error {
 		return nil
 	})
 	if err != nil {
+		err = networkContextError(ctx, err)
 		st.conn.asyncClose()
-		return normalizeTimeoutError(ctx, err)
+		return operationerror.WithRetry(err, false)
 	}
 
 	if st.closed {
@@ -513,8 +515,9 @@ func (fbConn *FbConn) freeStatementHandleLocked(ctx context.Context, handle int)
 			Option:          fbproto.DSQL_drop,
 		})
 	}); err != nil {
+		err = networkContextError(ctx, err)
 		fbConn.asyncClose()
-		return normalizeTimeoutError(ctx, err)
+		return operationerror.WithRetry(err, false)
 	}
 	return nil
 }
