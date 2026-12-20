@@ -148,6 +148,29 @@ func newSrpAuthPlugin(name string) (*SrpAuthPlugin, error) {
 	}, nil
 }
 
+func newDeferredSrpAuthPlugin(name string) *SrpAuthPlugin {
+	engine, err := newSRPEngine(name)
+	if err != nil {
+		panic(err)
+	}
+	return &SrpAuthPlugin{
+		variant: name,
+		engine:  engine,
+	}
+}
+
+func (p *SrpAuthPlugin) ensureClientKeys() {
+	if p.ClientPublic != nil && p.ClientSecret != nil {
+		return
+	}
+	public, private, err := p.engine.GenerateClientValues(nil)
+	if err != nil {
+		panic(err)
+	}
+	p.ClientPublic = public
+	p.ClientSecret = private
+}
+
 func (p *SrpAuthPlugin) Name() string {
 	return p.variant
 }
@@ -157,10 +180,12 @@ func (p *SrpAuthPlugin) Advertise() []string {
 }
 
 func (p *SrpAuthPlugin) InitialClientData() []byte {
+	p.ensureClientKeys()
 	return []byte(hex.EncodeToString(srpPad(p.ClientPublic)))
 }
 
 func (p *SrpAuthPlugin) HandleServerData(user string, password string, pluginName string, data []byte) (*AuthPluginStep, error) {
+	p.ensureClientKeys()
 	if len(data) == 0 {
 		p.lastProof = nil
 		p.lastSession = nil
