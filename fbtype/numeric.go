@@ -972,9 +972,6 @@ func int64FromWireCoefficient(coeff int64, scale int32) (int64, error) {
 	if scale == 0 {
 		return coeff, nil
 	}
-	if scale > 0 {
-		return mulPow10Int64(coeff, scale)
-	}
 	return divPow10ExactInt64(coeff, -scale)
 }
 
@@ -995,23 +992,6 @@ func divPow10ExactInt64(coeff int64, places int32) (int64, error) {
 	return coeff / pow, nil
 }
 
-func mulPow10Int64(coeff int64, exp int32) (int64, error) {
-	if exp > maxNumericScale {
-		return 0, fmt.Errorf("numeric value is out of range at scale %d", int32(0))
-	}
-	v := coeff
-	for i := int32(0); i < exp; i++ {
-		if v > math.MaxInt64/10 || v < math.MinInt64/10 {
-			product := new(big.Int).SetInt64(coeff)
-			pow := new(big.Int).Exp(big10, big.NewInt(int64(exp)), nil)
-			product.Mul(product, pow)
-			return 0, fmt.Errorf("%v is out of range for int64", product)
-		}
-		v *= 10
-	}
-	return v, nil
-}
-
 func parseScaledInt64Float(coeff int64, scale int32) (float64, error) {
 	var buf [40]byte
 	out := strconv.AppendInt(buf[:0], coeff, 10)
@@ -1028,17 +1008,6 @@ func formatScaledInt64(coeff int64, scale int32) string {
 
 	var buf [64]byte
 	out := buf[:0]
-	if scale > 0 {
-		if digits[0] == '-' {
-			out = append(out, '-')
-			digits = digits[1:]
-		}
-		out = append(out, digits...)
-		for i := int32(0); i < scale; i++ {
-			out = append(out, '0')
-		}
-		return string(out)
-	}
 	if scale == 0 {
 		return string(append(out, digits...))
 	}
