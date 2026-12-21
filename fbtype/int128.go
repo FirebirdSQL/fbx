@@ -823,6 +823,10 @@ func ParseInt128(s string) (Int128, error) {
 	return Int128{Int: v, Valid: true}, nil
 }
 
+func int128FitsInt64(hi, lo uint64) bool {
+	return (hi == 0 && lo <= math.MaxInt64) || (hi == ^uint64(0) && lo >= 0x8000000000000000)
+}
+
 func int128SetFromBinary(dst *big.Int, src []byte) error {
 	r := fbio.NewReader(src)
 	hi := r.Uint64BE()
@@ -830,7 +834,7 @@ func int128SetFromBinary(dst *big.Int, src []byte) error {
 	if err := r.Finish(); err != nil {
 		return fmt.Errorf("int128: %w", err)
 	}
-	if (hi == 0 && lo <= math.MaxInt64) || (hi == ^uint64(0) && lo >= 0x8000000000000000) {
+	if int128FitsInt64(hi, lo) {
 		dst.SetInt64(int64(lo))
 		return nil
 	}
@@ -884,16 +888,7 @@ func int128FitsInt64FromBinary(src []byte) (int64, bool, error) {
 		return 0, false, fmt.Errorf("int128: %w", err)
 	}
 
-	signBit := loU >> 63
-
-	if signBit == 0 {
-		if hiU == 0 {
-			return int64(loU), true, nil
-		}
-		return 0, false, nil
-	}
-
-	if hiU == ^uint64(0) {
+	if int128FitsInt64(hiU, loU) {
 		return int64(loU), true, nil
 	}
 

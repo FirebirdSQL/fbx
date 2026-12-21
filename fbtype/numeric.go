@@ -937,7 +937,7 @@ func decodeNumericWireInt64(src []byte, typeMetadata TypeMetadata) (coeff int64,
 	default:
 		hi := binary.BigEndian.Uint64(src[:8])
 		lo := binary.BigEndian.Uint64(src[8:])
-		if (hi == 0 && lo <= math.MaxInt64) || (hi == ^uint64(0) && lo >= 0x8000000000000000) {
+		if int128FitsInt64(hi, lo) {
 			return int64(lo), typeMetadata.Scale, true, nil
 		}
 		return 0, typeMetadata.Scale, false, nil
