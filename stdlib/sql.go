@@ -783,13 +783,9 @@ func namedValuesFromValues(values []driver.Value) []driver.NamedValue {
 type rowValueFunc func(src []byte) (driver.Value, error)
 
 func numericRowValueFunc(m *fbtype.Map, typeMetadata fbtype.TypeMetadata) rowValueFunc {
-	var d fbtype.Numeric
-	scanPlan := m.PlanScan(typeMetadata, &d)
+	var codec fbtype.NumericCodec
 	return func(src []byte) (driver.Value, error) {
-		if err := scanPlan.Scan(src, &d); err != nil {
-			return nil, err
-		}
-		return d.Value()
+		return codec.DecodeDatabaseSQLValue(m, typeMetadata, src)
 	}
 }
 

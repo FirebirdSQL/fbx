@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"encoding/binary"
 	"errors"
+	"math/big"
 	"net"
 	"os"
 	"reflect"
@@ -178,32 +179,134 @@ func TestNilConnectorInputsPanic(t *testing.T) {
 func TestNumericRowValueFunc(t *testing.T) {
 	t.Parallel()
 
+	m := fbtype.NewMap()
+
 	encodeInt64 := func(v int64) []byte {
 		buf := make([]byte, 8)
 		binary.BigEndian.PutUint64(buf, uint64(v))
 		return buf
 	}
 
-	valueFunc := numericRowValueFunc(
-		fbtype.NewMap(),
-		fbtype.NewTypeMetadata(fbproto.SQL_TYPE_INT64, 1, 8, -2),
-	)
-	tests := []struct {
-		src  []byte
-		want string
-	}{
-		{src: encodeInt64(12345), want: "123.45"},
-		{src: encodeInt64(-67890), want: "-678.90"},
-	}
+	t.Run("INT64/scaleNeg2", func(t *testing.T) {
+		valueFunc := numericRowValueFunc(
+			m,
+			fbtype.NewTypeMetadata(fbproto.SQL_TYPE_INT64, 1, 8, -2),
+		)
+		tests := []struct {
+			src  []byte
+			want string
+		}{
+			{src: encodeInt64(12345), want: "123.45"},
+			{src: encodeInt64(-67890), want: "-678.90"},
+		}
 
-	for _, tt := range tests {
-		got, err := valueFunc(tt.src)
+		for _, tt := range tests {
+			got, err := valueFunc(tt.src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
+				t.Fatalf("got %#v (%T), want %q", got, got, tt.want)
+			}
+		}
+	})
+
+	t.Run("NULL", func(t *testing.T) {
+		valueFunc := numericRowValueFunc(
+			m,
+			fbtype.NewTypeMetadata(fbproto.SQL_TYPE_INT64, 1, 8, -2),
+		)
+		got, err := valueFunc(nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got != tt.want {
-			t.Fatalf("got %#v (%T), want %q", got, got, tt.want)
+		if got != nil {
+			t.Fatalf("got %#v (%T), want nil", got, got)
 		}
+	})
+
+	t.Run("INT64/scale0", func(t *testing.T) {
+		metadata := fbtype.NewTypeMetadata(fbproto.SQL_TYPE_INT64, 1, 8, 0)
+		valueFunc := numericRowValueFunc(m, metadata)
+		src := encodeNumericRowValueWire(t, "123456789", 0, 0, 8)
+
+		got, err := valueFunc(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != "123456789" {
+			t.Fatalf("got %#v (%T), want %q", got, got, "123456789")
+		}
+	})
+
+	t.Run("INT128/wide", func(t *testing.T) {
+		metadata := fbtype.NewTypeMetadata(fbproto.SQL_TYPE_INT128, 1, 16, 0)
+		valueFunc := numericRowValueFunc(m, metadata)
+		for _, want := range []string{
+			"170141183460469231731687303715884105727",
+			"-170141183460469231731687303715884105728",
+		} {
+			src := encodeNumericRowValueWire(t, want, 0, 0, 16)
+			got, err := valueFunc(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != want {
+				t.Fatalf("got %#v (%T), want %q", got, got, want)
+			}
+		}
+	})
+}
+
+func encodeNumericRowValueWire(tb testing.TB, coefficient string, exp, scale int32, length uint32) []byte {
+	tb.Helper()
+	z, ok := new(big.Int).SetString(coefficient, 10)
+	if !ok {
+		tb.Fatalf("invalid coefficient %q", coefficient)
+	}
+	buf, err := fbtype.EncodeNumericBinaryFB(nil, fbtype.Numeric{Int: z, Exp: exp, Valid: true}, scale, length)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return buf
+}
+
+func BenchmarkNumericRowValueFunc(b *testing.B) {
+	m := fbtype.NewMap()
+	int64Scale0 := fbtype.NewTypeMetadata(fbproto.SQL_TYPE_INT64, 1, 8, 0)
+	int64ScaleNeg2 := fbtype.NewTypeMetadata(fbproto.SQL_TYPE_INT64, 1, 8, -2)
+	int128Scale0 := fbtype.NewTypeMetadata(fbproto.SQL_TYPE_INT128, 1, 16, 0)
+
+	srcInt64Scale0 := encodeNumericRowValueWire(b, "123456789", 0, 0, 8)
+	srcInt64ScaleNeg2 := encodeNumericRowValueWire(b, "123456700", -2, -2, 8)
+	srcInt128Wide := encodeNumericRowValueWire(b, "170141183460469231731687303715884105727", 0, 0, 16)
+
+	cases := []struct {
+		name     string
+		metadata fbtype.TypeMetadata
+		src      []byte
+	}{
+		{name: "INT64/scaleNeg2", metadata: int64ScaleNeg2, src: srcInt64ScaleNeg2},
+		{name: "INT64/scale0", metadata: int64Scale0, src: srcInt64Scale0},
+		{name: "INT128/wide", metadata: int128Scale0, src: srcInt128Wide},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			valueFunc := numericRowValueFunc(m, tc.metadata)
+			var sink driver.Value
+			b.ReportAllocs()
+			for b.Loop() {
+				value, err := valueFunc(tc.src)
+				if err != nil {
+					b.Fatal(err)
+				}
+				sink = value
+			}
+			if sink == nil {
+				b.Fatal("missing driver value")
+			}
+		})
 	}
 }
 
