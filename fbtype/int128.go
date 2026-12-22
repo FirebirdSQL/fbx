@@ -839,6 +839,12 @@ func int128SetFromBinary(dst *big.Int, src []byte) error {
 		return nil
 	}
 
+	return int128SetFromBinaryWide(dst, src)
+}
+
+// int128SetFromBinaryWide decodes a validated 16-byte INT128 wire value that
+// does not fit in int64. The caller must already have checked wire length.
+func int128SetFromBinaryWide(dst *big.Int, src []byte) error {
 	dst.SetBytes(src)
 	if src[0]&0x80 != 0 {
 		dst.Sub(dst, int128TwoPow128)

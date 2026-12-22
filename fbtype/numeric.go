@@ -573,7 +573,7 @@ func (p scanPlanBinaryNumericToFloat64Ptr) Scan(src []byte, dst any) error {
 	}
 
 	var n Numeric
-	if err := decodeNumericBinaryFBForScan(&n, src, p.typeMetadata); err != nil {
+	if err := decodeNumericBinaryFBWide(&n, src, scale); err != nil {
 		return err
 	}
 
@@ -614,7 +614,7 @@ func (p scanPlanBinaryNumericToInt64Ptr) Scan(src []byte, dst any) error {
 	}
 
 	var n Numeric
-	if err := decodeNumericBinaryFBForScan(&n, src, p.typeMetadata); err != nil {
+	if err := decodeNumericBinaryFBWide(&n, src, scale); err != nil {
 		return err
 	}
 
@@ -700,7 +700,7 @@ func (p scanPlanBinaryNumericToFloat64Scanner) Scan(src []byte, dst any) error {
 	}
 
 	var n Numeric
-	if err := decodeNumericBinaryFBForScan(&n, src, p.typeMetadata); err != nil {
+	if err := decodeNumericBinaryFBWide(&n, src, scale); err != nil {
 		return err
 	}
 
@@ -739,7 +739,7 @@ func (p scanPlanBinaryNumericToInt64Scanner) Scan(src []byte, dst any) error {
 	}
 
 	var n Numeric
-	if err := decodeNumericBinaryFBForScan(&n, src, p.typeMetadata); err != nil {
+	if err := decodeNumericBinaryFBWide(&n, src, scale); err != nil {
 		return err
 	}
 
@@ -773,7 +773,7 @@ func (p scanPlanBinaryNumericToTextScanner) Scan(src []byte, dst any) error {
 	}
 
 	var n Numeric
-	if err := decodeNumericBinaryFBForScan(&n, src, p.typeMetadata); err != nil {
+	if err := decodeNumericBinaryFBWide(&n, src, scale); err != nil {
 		return err
 	}
 
@@ -809,7 +809,7 @@ func (p scanPlanBinaryNumericToString) Scan(src []byte, dst any) error {
 	}
 
 	var n Numeric
-	if err := decodeNumericBinaryFBForScan(&n, src, p.typeMetadata); err != nil {
+	if err := decodeNumericBinaryFBWide(&n, src, scale); err != nil {
 		return err
 	}
 
@@ -954,7 +954,24 @@ func decodeNumericBinaryFBForScan(dst *Numeric, src []byte, typeMetadata TypeMet
 		*dst = Numeric{Int: big.NewInt(coeff), Exp: scale, Valid: true}
 		return nil
 	}
-	return DecodeNumericBinaryFB(dst, src, scale)
+	return decodeNumericBinaryFBWide(dst, src, scale)
+}
+
+// decodeNumericBinaryFBWide decodes an INT128 wire numeric coefficient that
+// does not fit in int64. Callers must have already run decodeNumericWireInt64.
+func decodeNumericBinaryFBWide(dst *Numeric, src []byte, scale int32) error {
+	z := new(big.Int)
+	if err := int128SetFromBinaryWide(z, src); err != nil {
+		*dst = Numeric{}
+		return err
+	}
+
+	*dst = Numeric{
+		Int:   z,
+		Exp:   scale,
+		Valid: true,
+	}
+	return nil
 }
 
 func int64FromNumeric(n Numeric) (int64, error) {
