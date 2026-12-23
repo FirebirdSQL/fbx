@@ -18,6 +18,32 @@ type emptyFmtStringer struct{}
 
 const utf8CharsetID = 4
 
+func BenchmarkTextCodecVarcharNONE(b *testing.B) {
+	const noneID = 0
+
+	for _, tc := range []struct {
+		name string
+		text string
+	}{
+		{"Empty", ""},
+		{"Raw", "raw\x00\xff"},
+		{"Long", strings.Repeat("Firebird ", 256)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			src := []byte(tc.text)
+			metadata := fbtype.NewTypeMetadata(fbproto.SQL_TYPE_VARYING, noneID, uint32(len(src)), 0)
+			var dst string
+			plan := fbtype.NewMap().PlanScan(metadata, &dst)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := plan.Scan(src, &dst); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkTextCodecVarcharUTF8(b *testing.B) {
 	const mixedUTF8 = "hello 漢 🙂"
 
