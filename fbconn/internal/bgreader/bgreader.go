@@ -2,7 +2,9 @@
 package bgreader
 
 import (
+	"errors"
 	"io"
+	"os"
 	"sync"
 
 	"github.com/firebirdsql/fbx/internal/iobufpool"
@@ -112,9 +114,19 @@ func (r *BGReader) bgRead() {
 	keepReading := true
 	for keepReading {
 		result := r.readChunk()
+		deadlineExceeded := errors.Is(result.err, os.ErrDeadlineExceeded)
 
 		r.cond.L.Lock()
-		r.readResults = append(r.readResults, result)
+		// A deadline can be reset before the next Read. If still active, it
+		// will interrupt the next transport read. Keep other network timeouts.
+		switch {
+		case !deadlineExceeded:
+			r.readResults = append(r.readResults, result)
+		case len(*result.buf) > 0:
+			r.readResults = append(r.readResults, readResult{buf: result.buf})
+		default:
+			iobufpool.Put(result.buf)
+		}
 		if r.status == StatusStopping || result.err != nil {
 			r.status = StatusStopped
 			keepReading = false

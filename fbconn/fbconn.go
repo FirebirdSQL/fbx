@@ -114,6 +114,10 @@ type FbConn struct {
 	contextWatcher *ctxwatch.ContextWatcher
 	contextHandler ctxwatch.Handler
 
+	deadlineMu      sync.Mutex
+	requestDeadline time.Time
+	cancelDeadlines int // op_cancel writes whose contexts have ended
+
 	cleanupDone         chan struct{}
 	Encoding            *fbproto.Encoding
 	internalTransaction *FBTransaction
@@ -1895,13 +1899,12 @@ func (fbConn *FbConn) CancelRequest(ctx context.Context) error {
 
 func (fbConn *FbConn) sendCancelOperation(ctx context.Context, kind int) (err error) {
 	if ctx != context.Background() {
-		handler := &DeadlineContextWatcherHandler{Conn: fbConn.conn}
+		handler := &DeadlineContextWatcherHandler{Conn: fbConn.conn, owner: fbConn, cancelWrite: true}
 		contextWatcher := ctxwatch.NewContextWatcher(handler)
 		contextWatcher.Watch(ctx)
 		defer func() {
 			contextWatcher.Unwatch()
 			if handler.err != nil {
-				fbConn.asyncClose()
 				err = operationerror.Join(err, handler.err)
 			}
 		}()
@@ -3424,10 +3427,23 @@ func (fbConn *FbConn) startTransactionTPB(ctx context.Context, tpb []byte, locke
 
 func (fbConn *FbConn) initContextWatcher() {
 	fbConn.contextHandler = fbConn.config.BuildContextWatcherHandler(fbConn)
-	if h, ok := fbConn.contextHandler.(*DeadlineContextWatcherHandler); ok {
+	if h := fbConn.contextDeadlineHandler(); h != nil {
 		h.owner = fbConn
 	}
 	fbConn.contextWatcher = ctxwatch.NewContextWatcher(fbConn.contextHandler)
+}
+
+// A custom handler can embed DeadlineContextWatcherHandler to manage socket deadlines.
+func (fbConn *FbConn) contextDeadlineHandler() *DeadlineContextWatcherHandler {
+	switch h := fbConn.contextHandler.(type) {
+	case interface {
+		deadlineHandler() *DeadlineContextWatcherHandler
+	}:
+		return h.deadlineHandler()
+	case *CancelRequestContextWatcherHandler:
+		return h.connectDeadline
+	}
+	return nil
 }
 
 // A successful attach must not reopen a connection closed during the handshake.
@@ -3453,11 +3469,7 @@ func (fbConn *FbConn) closedOperationError(ctx context.Context) error {
 
 // Called after Unwatch when the caller needs a usable connection.
 func (fbConn *FbConn) closedError() error {
-	h, _ := fbConn.contextHandler.(*DeadlineContextWatcherHandler)
-	if cancel, ok := fbConn.contextHandler.(*CancelRequestContextWatcherHandler); ok {
-		h = cancel.connectDeadline
-	}
-	if h != nil && h.err != nil {
+	if h := fbConn.contextDeadlineHandler(); h != nil && h.err != nil {
 		return operationerror.WithRetry(h.err, false)
 	}
 	return ErrConnClosed
@@ -3470,21 +3482,48 @@ type DeadlineContextWatcherHandler struct {
 	// DeadlineDelay is the delay to set on the deadline set on net.Conn when the context is canceled.
 	DeadlineDelay time.Duration
 
-	owner *FbConn
+	owner       *FbConn
+	cancelWrite bool
 
 	// err is safe to read after ContextWatcher.Unwatch returns.
 	err error
 }
 
+func (h *DeadlineContextWatcherHandler) deadlineHandler() *DeadlineContextWatcherHandler {
+	return h
+}
+
+// A request and its op_cancel writes share the socket. When a watcher stops,
+// keep the other deadlines active so a new transport read cannot block again.
+func (fbConn *FbConn) setWatchedDeadline(conn net.Conn, deadline time.Time, cancelWrite bool) error {
+	if fbConn == nil {
+		return conn.SetDeadline(deadline)
+	}
+	fbConn.deadlineMu.Lock()
+	defer fbConn.deadlineMu.Unlock()
+
+	if !cancelWrite {
+		fbConn.requestDeadline = deadline
+	} else if deadline.IsZero() {
+		fbConn.cancelDeadlines--
+	} else {
+		fbConn.cancelDeadlines++
+	}
+	if fbConn.cancelDeadlines > 0 {
+		return conn.SetDeadline(time.Now())
+	}
+	return conn.SetDeadline(fbConn.requestDeadline)
+}
+
 func (h *DeadlineContextWatcherHandler) HandleCancel(ctx context.Context) {
-	if err := h.Conn.SetDeadline(time.Now().Add(h.DeadlineDelay)); err != nil {
+	if err := h.owner.setWatchedDeadline(h.Conn, time.Now().Add(h.DeadlineDelay), h.cancelWrite); err != nil {
 		h.err = err
 		_ = h.Conn.Close()
 	}
 }
 
 func (h *DeadlineContextWatcherHandler) HandleUnwatchAfterCancel() {
-	if err := h.Conn.SetDeadline(time.Time{}); err != nil {
+	if err := h.owner.setWatchedDeadline(h.Conn, time.Time{}, h.cancelWrite); err != nil {
 		h.err = errors.Join(h.err, err)
 		_ = h.Conn.Close()
 	}
@@ -3572,7 +3611,7 @@ func (h *CancelRequestContextWatcherHandler) HandleCancel(ctx context.Context) {
 		// DeadlineDelay is zero or negative.
 		deadline = now.Add(100 * time.Millisecond)
 	}
-	if err := h.Conn.conn.SetDeadline(deadline); err != nil {
+	if err := h.Conn.setWatchedDeadline(h.Conn.conn, deadline, false); err != nil {
 		close(h.cancelFinishedChan)
 		h.Conn.asyncClose()
 		return
@@ -3677,7 +3716,7 @@ func (h *CancelRequestContextWatcherHandler) HandleUnwatchAfterCancel() {
 		h.pendingCancelReset.Store(true)
 	}
 
-	if err := h.Conn.conn.SetDeadline(time.Time{}); err != nil {
+	if err := h.Conn.setWatchedDeadline(h.Conn.conn, time.Time{}, false); err != nil {
 		h.Conn.asyncClose()
 	}
 }

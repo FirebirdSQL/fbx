@@ -104,6 +104,110 @@ func TestSendCancelOperationDeadlineErrors(t *testing.T) {
 	}
 }
 
+func TestCancelRequestKeepsFallbackReadDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, peer := net.Pipe()
+		defer func() { _ = client.Close() }()
+		defer func() { _ = peer.Close() }()
+		conn := newCancelOperationTestFbConn(client)
+		h := &CancelRequestContextWatcherHandler{Conn: conn, DeadlineDelay: time.Second}
+
+		// Delay the return from writing op_cancel until after the deadline.
+		writer := &blockFirstWriteConn{writeStarted: make(chan struct{}), releaseWrite: make(chan struct{})}
+		conn.writer.Reset(writer)
+		h.HandleCancel(t.Context())
+		<-writer.writeStarted
+		time.Sleep(h.DeadlineDelay)
+		synctest.Wait()
+		close(writer.releaseWrite)
+		<-h.cancelFinishedChan
+
+		// The outstanding operation must still time out, even with data available.
+		go func() { _, _ = peer.Write([]byte{1}) }()
+		var buf [1]byte
+		_, err := conn.bgReader.Read(buf[:])
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		h.HandleUnwatchAfterCancel()
+		_, err = conn.bgReader.Read(buf[:])
+		require.NoError(t, err)
+	})
+}
+
+func TestManualCancelRequestKeepsReadDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, peer := net.Pipe()
+		defer func() { _ = client.Close() }()
+		defer func() { _ = peer.Close() }()
+		conn := newCancelOperationTestFbConn(client)
+		type wrapped struct{ *DeadlineContextWatcherHandler }
+		conn.config = &Config{BuildContextWatcherHandler: func(c *FbConn) ctxwatch.Handler {
+			return &wrapped{&DeadlineContextWatcherHandler{Conn: c.Conn()}}
+		}}
+		conn.initContextWatcher()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		conn.contextWatcher.Watch(ctx)
+		defer conn.contextWatcher.Unwatch()
+
+		writer := &blockFirstWriteConn{writeStarted: make(chan struct{}), releaseWrite: make(chan struct{})}
+		conn.writer.Reset(writer)
+		done := make(chan error, 1)
+		go func() { done <- conn.CancelRequest(ctx) }()
+		<-writer.writeStarted
+		cancel()
+		synctest.Wait()
+		close(writer.releaseWrite)
+		require.NoError(t, <-done)
+		go func() { _, _ = peer.Write([]byte{1}) }()
+		_, err := conn.bgReader.Read(make([]byte, 1))
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	})
+}
+
+func TestLatePingCancellationDoesNotInterruptCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, peer := net.Pipe()
+		defer func() { _ = client.Close() }()
+		defer func() { _ = peer.Close() }()
+		conn := newCancelOperationTestFbConn(client)
+		cfg, err := ParseConfig("database=employee")
+		require.NoError(t, err)
+		conn.config = cfg
+		conn.initContextWatcher()
+
+		// Hold the write until the background reader has buffered the Ping reply
+		// and is waiting for more data. Cancellation interrupts that extra read.
+		writer := &blockFirstWriteConn{writeStarted: make(chan struct{}), releaseWrite: make(chan struct{})}
+		conn.writer.Reset(writer)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- conn.Ping(ctx) }()
+		<-writer.writeStarted
+		require.NoError(t, writeProbeResponse(fbproto.NewXDRWriter(peer), 0))
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		close(writer.releaseWrite)
+		require.NoError(t, <-done)
+
+		conn.writer.Reset(client)
+		tx := &FBTransaction{Connection: conn, Handle: 42}
+		go func() { done <- tx.Commit(t.Context()) }()
+		r := fbproto.NewXDRReader(peer)
+		for _, want := range []int{fbproto.Op_commit, tx.Handle} {
+			got, err := r.ReadInt32()
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		}
+		synctest.Wait()
+		require.Empty(t, done, "Commit must wait for its own reply")
+		require.NoError(t, writeProbeResponse(fbproto.NewXDRWriter(peer), 0))
+		require.NoError(t, <-done)
+		require.True(t, tx.Closed)
+	})
+}
+
 func TestCheckConnDeadlineReset(t *testing.T) {
 	for _, resetErr := range []error{nil, errors.New("reset failed")} {
 		synctest.Test(t, func(t *testing.T) {

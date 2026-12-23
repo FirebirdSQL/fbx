@@ -3,12 +3,17 @@ package bgreader_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
+	"os"
 	"runtime"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/firebirdsql/fbx/fbconn/internal/bgreader"
 	"github.com/stretchr/testify/require"
@@ -134,11 +139,12 @@ func TestBGReaderReadWaitsForBackgroundRead(t *testing.T) {
 }
 
 func TestBGReaderErrorWhenStarted(t *testing.T) {
+	readErr := &net.OpError{Op: "read", Net: "tcp", Err: syscall.ETIMEDOUT}
 	rr := &mockReader{
 		readFuncs: []mockReadFunc{
 			func(p []byte) (int, error) { return copy(p, []byte("foo")), nil },
 			func(p []byte) (int, error) { return copy(p, []byte("bar")), nil },
-			func(p []byte) (int, error) { return copy(p, []byte("baz")), errors.New("oops") },
+			func(p []byte) (int, error) { return copy(p, []byte("baz")), readErr },
 		},
 	}
 
@@ -146,7 +152,50 @@ func TestBGReaderErrorWhenStarted(t *testing.T) {
 	bgr.Start()
 	buf, err := io.ReadAll(bgr)
 	require.Equal(t, []byte("foobarbaz"), buf)
-	require.EqualError(t, err, "oops")
+	require.ErrorIs(t, err, readErr)
+}
+
+func TestBGReaderReadDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		defer func() { _ = conn.Close() }()
+		r := bgreader.New(conn)
+		r.Start()
+		done := make(chan error, 1)
+		go func() {
+			_, err := r.Read(make([]byte, 1))
+			done <- err
+		}()
+		synctest.Wait()
+
+		require.NoError(t, conn.SetReadDeadline(time.Now()))
+		require.ErrorIs(t, <-done, os.ErrDeadlineExceeded)
+
+		r.Start()
+		synctest.Wait()
+		require.EqualValues(t, bgreader.StatusStopped, r.Status())
+		require.NoError(t, conn.SetReadDeadline(time.Time{}))
+		require.NoError(t, peer.Close())
+		_, err := r.Read(make([]byte, 1))
+		require.ErrorIs(t, err, io.EOF)
+	})
+}
+
+func TestBGReaderTimeoutWithData(t *testing.T) {
+	r := bgreader.New(&mockReader{readFuncs: []mockReadFunc{
+		func(p []byte) (int, error) { return copy(p, "abcd"), fmt.Errorf("read: %w", os.ErrDeadlineExceeded) },
+		func(p []byte) (int, error) { return copy(p, "ef"), io.EOF },
+	}})
+	r.Start()
+	var buf [2]byte
+	for _, want := range []string{"ab", "cd"} {
+		n, err := r.Read(buf[:])
+		require.NoError(t, err)
+		require.Equal(t, want, string(buf[:n]))
+	}
+	n, err := r.Read(buf[:])
+	require.ErrorIs(t, err, io.EOF)
+	require.Equal(t, "ef", string(buf[:n]))
 }
 
 func TestBGReaderErrorWhenStopped(t *testing.T) {
