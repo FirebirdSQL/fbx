@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"modernc.org/mathutil"
 )
 
 const (
@@ -84,7 +83,7 @@ func TestGenerateSaltLength(t *testing.T) {
 func manualClientProof(engine *srpEngine, user string, salt []byte, A, B *big.Int, K []byte) []byte {
 	n1 := srpBytesToBigInt(srpBigIntToSha1(engine.prime))
 	n2 := srpBytesToBigInt(srpBigIntToSha1(engine.generator))
-	n3 := mathutil.ModPowBigInt(n1, n2, engine.prime)
+	n3 := new(big.Int).Exp(n1, n2, engine.prime)
 	n4 := srpStringHash(user)
 
 	digest := engine.variant.hashFunc()
