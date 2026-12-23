@@ -441,9 +441,7 @@ func (c *Conn) prepareBatchTx(ctx context.Context, tx *dbTx, sql string, opts Ba
 	}
 
 	if err != nil && st != nil {
-		cleanupCtx, cancel := cleanupContext(ctx)
-		defer cancel()
-		if deallocErr := st.Deallocate(cleanupCtx); deallocErr != nil {
+		if deallocErr := st.Deallocate(ctx); deallocErr != nil {
 			c.die()
 			err = operationerror.Join(err, deallocErr)
 		}
@@ -692,11 +690,14 @@ func (c *Conn) Config() *ConnConfig {
 
 // Exec executes sql inside internal transaction. sql can be either a prepared statement name or an SQL string. arguments should be referenced
 // positionally from the sql string as ?.
-// For a single SQL command with a temporary statement, ctx also controls its
-// release. A release error after a successful autocommit cannot undo the commit.
+//
 // Pass one [BatchRows] argument to execute a complete batch with default options.
 // No rows remain queued after Exec returns. In autocommit mode, per-row errors
-// roll back the batch; an explicit transaction remains under caller control.
+// roll back the batch. The caller controls an explicit transaction.
+//
+// Exec also uses ctx to release the batch and any temporary statement. If
+// cleanup fails, Exec closes the connection and returns an error. In autocommit
+// mode the changes may already be committed, so retrying can apply them twice.
 func (c *Conn) Exec(ctx context.Context, sql string, arguments ...any) (fbconn.QueryStatus, error) {
 	return c.execTx(ctx, nil, sql, arguments...)
 }

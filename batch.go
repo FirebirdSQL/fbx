@@ -17,6 +17,10 @@ import (
 // Exec uses the default [BatchOptions]. All encoded rows must fit in the server
 // batch buffer; executions are not split into chunks. BLOB and ARRAY parameters
 // are not supported. Use [PreparedBatch] for configurable, reusable batches.
+//
+// In autocommit mode, [Conn.Exec] can return a cleanup error after committing
+// the batch. With [Tx.Exec], a cleanup failure that closes the connection
+// also prevents further use of the transaction.
 type BatchRows [][]any
 
 func (c *Conn) execBatchRows(ctx context.Context, tx *dbTx, sql string, mode QueryExecMode, rows BatchRows) (status fbconn.QueryStatus, err error) {
@@ -29,11 +33,9 @@ func (c *Conn) execBatchRows(ctx context.Context, tx *dbTx, sql string, mode Que
 	// transaction, or an implicit transaction managed with Autocommit disabled.
 	releaseInternalTx := tx == nil && c.config.Autocommit && !c.fbConn.ActiveExplicitTx()
 	defer func() {
-		cleanupCtx, cancel := cleanupContext(ctx)
-		defer cancel()
-		cleanupErr := b.releaseWireResources(cleanupCtx)
+		cleanupErr := b.releaseWireResources(ctx)
 		if cleanupErr == nil && temporary {
-			cleanupErr = b.releaseStoredStatement(cleanupCtx)
+			cleanupErr = b.releaseStoredStatement(ctx)
 		}
 		// Prepare may have started a transaction even if encoding failed or
 		// the batch was empty. Execute already finishes it on its normal path.
@@ -395,9 +397,9 @@ func (b *PreparedBatch) checkReady() error {
 // are no locally queued rows.
 //
 // An error before sending rows preserves the queue. If rows may have been sent,
-// Flush discards the local queue and attempts to cancel all server rows using a
-// separate, bounded context. Re-add the entire set after a successful reset;
-// if reset fails, retry Cancel or Close before further use.
+// Flush clears the local queue and uses ctx to discard all rows queued on the
+// server. After a successful reset, re-add the entire set. If the reset fails
+// and the connection is still open, call Cancel or Close with a fresh context.
 func (b *PreparedBatch) Flush(ctx context.Context) error {
 	if err := b.checkReady(); err != nil {
 		return err
@@ -464,9 +466,7 @@ func (b *PreparedBatch) resetAfterError(ctx context.Context, operationErr error)
 	if b.conn.IsClosed() {
 		return operationErr
 	}
-	cleanupCtx, cancel := cleanupContext(ctx)
-	defer cancel()
-	return operationerror.Join(operationErr, b.Cancel(cleanupCtx))
+	return operationerror.Join(operationErr, b.Cancel(ctx))
 }
 
 func (b *PreparedBatch) releaseWireResources(ctx context.Context) error {

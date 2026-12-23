@@ -15,6 +15,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func dropTestTable(t testing.TB, conn *Conn, table string) {
+	t.Helper()
+	// The operation under test may have timed out and closed its connection.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if conn.IsClosed() {
+		fresh, err := ConnectConfig(ctx, conn.Config())
+		require.NoError(t, err)
+		defer func() { _ = fresh.Close(ctx) }()
+		conn = fresh
+	}
+	_, err := conn.Exec(ctx, "drop table "+table)
+	assert.NoError(t, err)
+}
+
 // Fail the next protocol operation after a successful implicit commit. The
 // failure happens before cleanup can send anything, but the INSERT is committed.
 type cleanupFailureHandler struct {
@@ -71,10 +86,7 @@ func testCommittedOperationCleanup(t *testing.T, query bool) {
 	table := fmt.Sprintf("fbx_rev_%d", time.Now().UnixNano()%1000000000000)
 	_, err = admin.Exec(ctx, "create table "+table+" (id integer)")
 	require.NoError(t, err)
-	defer func() {
-		_, dropErr := admin.Exec(ctx, "drop table "+table)
-		assert.NoError(t, dropErr)
-	}()
+	defer dropTestTable(t, admin, table)
 	var handler *cleanupFailureHandler
 	config.BuildContextWatcherHandler = func(conn *fbconn.FbConn) ctxwatch.Handler {
 		handler = &cleanupFailureHandler{
@@ -124,10 +136,7 @@ func TestCanceledRowsCloseDoesNotCommitReturningInsert(t *testing.T) {
 	table := fmt.Sprintf("FBX_CANCEL_%x", time.Now().UnixNano())
 	_, err := observer.Exec(ctx, "create table "+table+" (id integer primary key)")
 	require.NoError(t, err)
-	defer func() {
-		_, err := observer.Exec(ctx, "drop table "+table)
-		assert.NoError(t, err)
-	}()
+	defer dropTestTable(t, observer, table)
 
 	// Let Close finish receiving the affected-row count even after cancel.
 	// This exercises cancellation at the subsequent implicit commit.
@@ -174,10 +183,7 @@ func TestBeginFuncCanceledCommitDoesNotAuthorizeCallbackRetry(t *testing.T) {
 	table := fmt.Sprintf("fbx_rev_%d", time.Now().UnixNano()%1000000000000)
 	_, err = conn.Exec(ctx, "create table "+table+" (id integer)")
 	require.NoError(t, err)
-	defer func() {
-		_, dropErr := conn.Exec(ctx, "drop table "+table)
-		assert.NoError(t, dropErr)
-	}()
+	defer dropTestTable(t, conn, table)
 	callCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	err = BeginFunc(callCtx, conn, func(tx Tx) error {
@@ -237,6 +243,28 @@ func (c *partialStatementWrite) Write(p []byte) (int, error) {
 	return n + blocked, err
 }
 
+func connectWithPartialStatementWrite(t *testing.T, config *ConnConfig) (*Conn, *partialStatementWrite) {
+	t.Helper()
+	pipe, peer := net.Pipe()
+	t.Cleanup(func() {
+		_ = pipe.Close()
+		_ = peer.Close()
+	})
+	wire := &partialStatementWrite{pipe: pipe}
+	cfg := config.Copy()
+	cfg.WireCompression = false
+	dial := cfg.DialFunc
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		raw, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		wire.Conn = raw
+		return wire, nil
+	}
+	return mustConnect(t, cfg), wire
+}
+
 func TestExecCanceledWhileFreeingTemporaryStatement(t *testing.T) {
 	dsn := os.Getenv("FBX_TEST_DATABASE")
 	if dsn == "" {
@@ -252,10 +280,7 @@ func TestExecCanceledWhileFreeingTemporaryStatement(t *testing.T) {
 	table := fmt.Sprintf("FBX_DROP_%x", time.Now().UnixNano())
 	_, err := observer.Exec(ctx, "create table "+table+" (id integer primary key)")
 	require.NoError(t, err)
-	defer func() {
-		_, err := observer.Exec(ctx, "drop table "+table)
-		assert.NoError(t, err)
-	}()
+	defer dropTestTable(t, observer, table)
 	insert := "insert into " + table + " (id) values (?)"
 
 	for _, tc := range []struct {
@@ -263,29 +288,19 @@ func TestExecCanceledWhileFreeingTemporaryStatement(t *testing.T) {
 		id         byte
 		explicit   bool
 		execParams bool
+		batch      bool
 	}{
 		{name: "Conn.Exec", id: 1},
 		{name: "Tx.Exec", id: 3, explicit: true},
 		{name: "FbConn.ExecParams", id: 4, execParams: true},
+		{name: "Conn.Exec_BatchRows", id: 5, batch: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := config.Copy()
-			cfg.WireCompression = false
-			pipe, peer := net.Pipe()
-			defer func() { _ = pipe.Close() }()
-			defer func() { _ = peer.Close() }()
-			wire := &partialStatementWrite{pipe: pipe}
-			dial := cfg.DialFunc
-			cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				raw, err := dial(ctx, network, addr)
-				if err != nil {
-					return nil, err
-				}
-				wire.Conn = raw
-				return wire, nil
-			}
-			conn := mustConnect(t, cfg)
+			conn, wire := connectWithPartialStatementWrite(t, config)
 			defer func() { _ = conn.Close(ctx) }()
+			if tc.batch {
+				skipIfBatchUnsupported(ctx, t, conn)
+			}
 			exec := conn.Exec
 			if tc.explicit {
 				tx, err := conn.Begin(ctx)
@@ -322,13 +337,16 @@ func TestExecCanceledWhileFreeingTemporaryStatement(t *testing.T) {
 					cancel()
 				}
 				// Bound a broken implementation that keeps waiting for the peer.
-				release = time.AfterFunc(4*time.Second, func() { _ = peer.Close() })
+				release = time.AfterFunc(4*time.Second, func() { _ = wire.pipe.Close() })
 			}
 			var err error
-			if tc.execParams {
+			switch {
+			case tc.execParams:
 				// INTEGER parameters are already encoded at the FbConn API.
 				_, err = conn.FbConn().ExecParams(reqCtx, insert, [][]byte{{0, 0, 0, tc.id}}).Close()
-			} else {
+			case tc.batch:
+				_, err = exec(reqCtx, insert, BatchRows{{int(tc.id)}})
+			default:
 				_, err = exec(reqCtx, insert, int(tc.id))
 			}
 			require.NotNil(t, release, "FreeStatement must reach the socket")
@@ -348,7 +366,7 @@ func TestExecCanceledWhileFreeingTemporaryStatement(t *testing.T) {
 			} else {
 				require.Equal(t, 1, commits)
 				var count int
-				require.NoError(t, observer.QueryRow(ctx, "select cast(count(*) as int) from "+table+" where id=1").Scan(&count))
+				require.NoError(t, observer.QueryRow(ctx, "select cast(count(*) as int) from "+table+" where id=?", int(tc.id)).Scan(&count))
 				require.Equal(t, 1, count)
 			}
 		})
