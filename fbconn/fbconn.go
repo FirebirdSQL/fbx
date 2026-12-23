@@ -233,7 +233,8 @@ func ConnectConfig(ctx context.Context, config *Config) (*FbConn, error) {
 	if config.AfterConnect != nil {
 		err := config.AfterConnect(ctx, fbConn)
 		if err != nil {
-			err = operationerror.WithContext(err, ctx.Err())
+			// A retryable error from the last command says nothing about earlier commands.
+			err = operationerror.WithRetry(operationerror.WithContext(err, ctx.Err()), false)
 			_ = fbConn.conn.Close()
 			return nil, &ConnectError{Config: config, err: fmt.Errorf("AfterConnect error: %w", err)}
 		}
@@ -987,7 +988,7 @@ connectLoop:
 		err = config.ValidateConnect(ctx, fbConn)
 		if err != nil {
 			if _, ok := err.(*NotPreferredError); !ignoreNotPreferredErr || !ok {
-				err = operationerror.WithContext(err, ctx.Err())
+				err = operationerror.WithRetry(operationerror.WithContext(err, ctx.Err()), false)
 				_ = fbConn.conn.Close()
 				return nil, connectConfig.wrapError("ValidateConnect failed", err)
 			}

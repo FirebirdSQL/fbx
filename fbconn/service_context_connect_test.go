@@ -1,7 +1,6 @@
 package fbconn
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -39,38 +38,28 @@ func TestConnectLookupTimeoutOnFallback(t *testing.T) {
 }
 
 func TestConnectRetryRequiresAllAttempts(t *testing.T) {
-	var replies bytes.Buffer
-	w := fbproto.NewXDRWriter(&replies)
-	encoding, err := fbproto.NewEncoding("UTF8")
-	require.NoError(t, err)
-	require.NoError(t, writeAuthenticatedProbeAccept(w, encoding))
-	require.NoError(t, writeProbeResponse(w, 42))
-	require.NoError(t, writeProbeResponseData(w, 0, []byte{fbproto.Isc_info_end}))
-
+	unclassified := errors.New("unclassified dial failure")
 	retryable := &fbconnError{msg: "request not sent", safeToRetry: true}
 	for _, tc := range []struct {
 		name          string
 		first, second error
 		retry         bool
 	}{
-		{"application deadline first", context.DeadlineExceeded, retryable, false},
-		{"application deadline last", retryable, context.DeadlineExceeded, false},
+		{"unclassified first", unclassified, retryable, false},
+		{"unclassified last", retryable, unclassified, false},
 		{"retry denied", retryable, &fbconnError{msg: "request sent"}, false},
 		{"both safe", retryable, &fbconnError{msg: "also safe", safeToRetry: true}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := serviceContextConfig(t, nil).ConnectionConfig
 			cfg.Fallbacks = []*FallbackConfig{{Host: "fallback", Port: cfg.Port}}
-			cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) {
-				return &deferredExecuteScriptConn{responses: bytes.NewReader(replies.Bytes())}, nil
-			}
 			attempts := 0
-			cfg.ValidateConnect = func(context.Context, *FbConn) error {
+			cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) {
 				attempts++
 				if attempts == 1 {
-					return tc.first
+					return nil, tc.first
 				}
-				return tc.second
+				return nil, tc.second
 			}
 
 			conn, err := ConnectConfig(t.Context(), cfg)

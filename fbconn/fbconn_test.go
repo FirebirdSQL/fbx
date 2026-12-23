@@ -417,16 +417,23 @@ func TestConnectWithValidateConnect(t *testing.T) {
 
 func TestConnectCallbackError(t *testing.T) {
 	for _, name := range []string{"ValidateConnect", "AfterConnect"} {
-		for _, outcome := range []string{"active", "canceled"} {
+		for _, outcome := range []string{"active", "canceled", "ping deadline"} {
 			t.Run(name+"/"+outcome, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				config, err := fbconn.ParseConfig(os.Getenv("FBX_TEST_DATABASE"))
 				require.NoError(t, err)
 				callbackErr := fmt.Errorf("application deadline: %w", context.DeadlineExceeded)
-				callback := func(context.Context, *fbconn.FbConn) error {
-					if outcome == "canceled" {
+				callback := func(ctx context.Context, c *fbconn.FbConn) error {
+					switch outcome {
+					case "canceled":
 						cancel()
+					case "ping deadline":
+						expired, stop := context.WithDeadline(ctx, time.Time{})
+						defer stop()
+						callbackErr = c.Ping(expired)
+						require.ErrorIs(t, callbackErr, context.DeadlineExceeded)
+						require.True(t, fbconn.SafeToRetry(callbackErr))
 					}
 					return callbackErr
 				}
@@ -440,7 +447,8 @@ func TestConnectCallbackError(t *testing.T) {
 				require.Nil(t, conn)
 				require.ErrorIs(t, err, callbackErr)
 				require.Equal(t, outcome == "canceled", errors.Is(err, context.Canceled))
-				require.False(t, fbconn.Timeout(err))
+				require.Equal(t, outcome == "ping deadline", fbconn.Timeout(err))
+				require.False(t, fbconn.SafeToRetry(err))
 			})
 		}
 	}

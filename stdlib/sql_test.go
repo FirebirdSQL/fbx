@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2049,4 +2050,52 @@ func TestOptionAfterConnect_ErrorClosesConnection(t *testing.T) {
 	require.NotNil(t, connected)
 	defer func() { require.NoError(t, connected.Close(context.Background())) }()
 	require.True(t, connected.IsClosed())
+}
+
+func TestAfterConnectFailureDoesNotRetry(t *testing.T) {
+	for _, source := range []string{"stdlib", "pool"} {
+		for _, failure := range []string{"closed", "ping deadline", "wrapped bad conn"} {
+			t.Run(source+"/"+failure, func(t *testing.T) {
+				var calls atomic.Int32
+				afterConnect := func(ctx context.Context, conn *fbx.Conn) error {
+					calls.Add(1)
+					if failure == "closed" {
+						return conn.Close(ctx)
+					}
+					expired, cancel := context.WithDeadline(ctx, time.Time{})
+					defer cancel()
+					err := conn.Ping(expired)
+					if failure == "wrapped bad conn" {
+						return errors.Join(err, driver.ErrBadConn)
+					}
+					return err
+				}
+
+				var db *sql.DB
+				if source == "pool" {
+					cfg, err := fbxpool.ParseConfig(os.Getenv("FBX_TEST_DATABASE"))
+					require.NoError(t, err)
+					cfg.AfterConnect = afterConnect
+					pool, err := fbxpool.NewWithConfig(t.Context(), cfg)
+					require.NoError(t, err)
+					defer pool.Close()
+					db = stdlib.OpenDBFromPool(pool)
+				} else {
+					db = openDB(t, stdlib.OptionAfterConnect(afterConnect))
+				}
+				defer closeDB(t, db)
+
+				_, err := db.ExecContext(t.Context(), "select 1 from rdb$database")
+				require.Equal(t, int32(1), calls.Load())
+				require.NotErrorIs(t, err, driver.ErrBadConn)
+				require.False(t, fbconn.SafeToRetry(err))
+				if failure == "closed" {
+					require.ErrorIs(t, err, fbconn.ErrConnClosed)
+				} else {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.True(t, fbconn.Timeout(err))
+				}
+			})
+		}
+	}
 }

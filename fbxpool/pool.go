@@ -13,6 +13,7 @@ import (
 
 	"github.com/firebirdsql/fbx"
 	"github.com/firebirdsql/fbx/fbconn"
+	"github.com/firebirdsql/fbx/internal/operationerror"
 	"github.com/jackc/puddle/v2"
 )
 
@@ -125,6 +126,7 @@ type Config struct {
 	BeforeConnect func(context.Context, *fbx.ConnConfig) error
 
 	// AfterConnect is called after a connection is established, but before it is added to the pool.
+	// Returning an error or closing the connection aborts the attempt.
 	AfterConnect func(context.Context, *fbx.Conn) error
 
 	// BeforeAcquire is called before a connection is acquired from the pool. It must return true to allow the
@@ -292,10 +294,13 @@ func NewWithConfig(ctx context.Context, config *Config) (*Pool, error) {
 				if p.afterConnect != nil {
 					err = p.afterConnect(ctx, conn)
 					if err != nil {
-						// Preserve the callback error; the connection is unusable even if
-						// best-effort cleanup also fails.
-						_ = conn.Close(ctx)
-						return nil, err
+						// The callback may have committed work before its last command failed.
+						ctxErr := ctx.Err()
+						err = operationerror.Join(err, conn.Close(ctx))
+						return nil, operationerror.WithRetry(operationerror.WithContext(err, ctxErr), false)
+					}
+					if conn.IsClosed() {
+						return nil, operationerror.WithContext(fbconn.ErrConnClosed, ctx.Err())
 					}
 				}
 

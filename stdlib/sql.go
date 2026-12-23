@@ -131,6 +131,7 @@ import (
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/firebirdsql/fbx/fbtype"
 	"github.com/firebirdsql/fbx/fbxpool"
+	"github.com/firebirdsql/fbx/internal/operationerror"
 )
 
 var (
@@ -187,7 +188,8 @@ func OptionBeforeConnect(bc func(context.Context, *fbx.ConnConfig) error) Option
 }
 
 // OptionAfterConnect sets a function called after each connection created by
-// [GetConnector] or [OpenDB]. Returning an error aborts that connection attempt.
+// [GetConnector] or [OpenDB]. Returning an error or closing the connection
+// aborts the attempt. The callback may have already committed changes.
 // Pool connectors ignore this option; configure connection hooks on
 // [fbxpool.Config] instead.
 func OptionAfterConnect(ac func(context.Context, *fbx.Conn) error) OptionOpenDB {
@@ -302,6 +304,25 @@ type connector struct {
 	driver        *Driver
 }
 
+// Connector.Connect must never return driver.ErrBadConn. Even a wrapped
+// marker makes database/sql repeat the connection callbacks.
+func connectError(err error) error {
+	if errors.Is(err, driver.ErrBadConn) {
+		return &connectFailure{err}
+	}
+	return err
+}
+
+// Forward other diagnostics without exposing ErrBadConn through Unwrap.
+type connectFailure struct{ error }
+
+func (e *connectFailure) Is(target error) bool {
+	return target != driver.ErrBadConn && errors.Is(e.error, target)
+}
+
+func (e *connectFailure) As(target any) bool { return errors.As(e.error, target) }
+func (e *connectFailure) SafeToRetry() bool  { return false }
+
 // Connect implements [driver.Connector] by opening a native connection or
 // acquiring one from the configured pool.
 func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -316,24 +337,26 @@ func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
 		connConfig = *c.config.Copy()
 
 		if err = c.beforeConnect(ctx, &connConfig); err != nil {
-			return nil, err
+			return nil, connectError(err)
 		}
 		if err = validateConnConfig(&connConfig); err != nil {
 			return nil, err
 		}
 
 		if conn, err = fbx.ConnectConfig(ctx, &connConfig); err != nil {
-			return nil, err
+			return nil, connectError(err)
 		}
 
 		if err = c.afterConnect(ctx, conn); err != nil {
-			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			closeErr := conn.Close(closeCtx)
-			cancel()
-			if closeErr != nil {
-				return nil, errors.Join(err, fmt.Errorf("close connection after AfterConnect error: %w", closeErr))
+			ctxErr := ctx.Err()
+			if closeErr := conn.Close(ctx); closeErr != nil {
+				err = operationerror.Join(err, fmt.Errorf("close connection after AfterConnect error: %w", closeErr))
 			}
-			return nil, err
+			err = operationerror.WithRetry(operationerror.WithContext(err, ctxErr), false)
+			return nil, connectError(err)
+		}
+		if conn.IsClosed() {
+			return nil, operationerror.WithContext(fbconn.ErrConnClosed, ctx.Err())
 		}
 
 		closeConn = conn.Close
@@ -346,7 +369,7 @@ func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
 
 		pconn, err = c.pool.Acquire(ctx)
 		if err != nil {
-			return nil, err
+			return nil, connectError(err)
 		}
 
 		conn = pconn.Conn()
@@ -464,7 +487,7 @@ type driverConnector struct {
 func (dc *driverConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	conn, err := fbx.ConnectConfig(ctx, dc.config)
 	if err != nil {
-		return nil, err
+		return nil, connectError(err)
 	}
 
 	return &Conn{
