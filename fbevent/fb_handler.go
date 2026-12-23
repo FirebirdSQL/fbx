@@ -63,11 +63,7 @@ func (h *fbEventHandler) registerLocked(ctx context.Context, channelErr <-chan e
 }
 
 func (h *fbEventHandler) queue(ctx context.Context) error {
-	err := h.conn.QueueEvent(eventctx.Queue{Context: ctx, ResponseTimeout: managerOperationTimeout}, h.handle)
-	if ctx.Err() != nil && fbconn.SafeToRetry(err) && errors.Is(err, ctx.Err()) {
-		return ctx.Err()
-	}
-	return err
+	return h.conn.QueueEvent(eventctx.Queue{Context: ctx, ResponseTimeout: managerOperationTimeout}, h.handle)
 }
 
 func (h *fbEventHandler) unregister(ctx context.Context) error {

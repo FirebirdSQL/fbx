@@ -13,6 +13,15 @@ import (
 
 const eventLockRetryInterval = 5 * time.Millisecond
 
+// WaitForEvent recognizes the bare listener deadline as a normal timeout.
+// Only return it when the listener stopped waiting before the request was sent.
+func eventWaitError(ctx context.Context) error {
+	if _, ok := ctx.(eventctx.Queue); ok {
+		return ctx.Err()
+	}
+	return newContextAlreadyDoneError(ctx)
+}
+
 // watchEventResponse watches the context for an event request on the main connection.
 // Manager requests use a separate timeout so the reply can be read even if the
 // listener times out. On success, call the returned cleanup function when the request ends.
@@ -21,7 +30,7 @@ func (fbConn *FbConn) watchEventResponse(ctx context.Context) (context.Context, 
 		return ctx, func() {}, nil
 	}
 	if ctx.Err() != nil {
-		return nil, nil, newContextAlreadyDoneError(ctx)
+		return nil, nil, eventWaitError(ctx)
 	}
 	ctx, cancel := eventctx.ForResponse(ctx)
 	fbConn.contextWatcher.Watch(ctx)
@@ -46,7 +55,7 @@ func (fbConn *FbConn) lockEventOperation(ctx context.Context) error {
 		if ctx != context.Background() {
 			select {
 			case <-ctx.Done():
-				return newContextAlreadyDoneError(ctx)
+				return eventWaitError(ctx)
 			case <-time.After(eventLockRetryInterval):
 			}
 			continue

@@ -295,16 +295,21 @@ func TestReadSingleEventFromXDRIncompleteEventBuffer(t *testing.T) {
 func TestSetEventErrorKeepsFirstFailure(t *testing.T) {
 	t.Parallel()
 
-	fbConn := &FbConn{}
-	firstErr := errors.New("first channel failure")
+	fbConn := &FbConn{status: connStatusIdle}
+	firstErr := &fbconnError{msg: "first channel failure", err: context.DeadlineExceeded, safeToRetry: true}
 	secondErr := errors.New("secondary close failure")
 
 	fbConn.setEventError(firstErr)
 	fbConn.setEventError(secondErr)
 
-	got := fbConn.takeEventError()
+	ctx, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	got := fbConn.QueueEvent(eventctx.Queue{Context: ctx}, &EventHandle{})
 	require.ErrorIs(t, got, firstErr)
 	require.NotErrorIs(t, got, secondErr)
+	require.False(t, fbConn.IsClosed())
+	require.True(t, SafeToRetry(got))
+	require.False(t, Timeout(got))
 }
 
 func TestSetEventErrorAllowsNewFailureAfterTake(t *testing.T) {
@@ -393,6 +398,8 @@ func TestLockEventOperationReturnsContextErrorWhileBusy(t *testing.T) {
 	defer cancel()
 
 	err := fbConn.lockEventOperation(ctx)
-	require.Error(t, err)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.True(t, Timeout(err))
+	require.True(t, SafeToRetry(err))
+	require.Equal(t, context.DeadlineExceeded, fbConn.lockEventOperation(eventctx.Queue{Context: ctx}))
 }
