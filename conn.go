@@ -795,9 +795,9 @@ func (c *Conn) finishExecCleanup(ctx context.Context, cause, cleanupErr error) e
 	ctxErr := ctx.Err()
 	c.die()
 	err := operationerror.Join(cause, cleanupErr)
-	if ctxErr != nil && errors.Is(cleanupErr, fbconn.ErrConnClosed) {
+	if ctxErr != nil && errors.Is(cleanupErr, fbconn.ErrConnClosed) && !fbconn.Timeout(cause) {
 		// The watcher can close the connection after a successful reply.
-		// The next cleanup step then fails before it checks ctx.
+		// A network timeout was already classified before connection cleanup.
 		err = operationerror.WithContext(err, ctxErr)
 	}
 	return err

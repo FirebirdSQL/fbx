@@ -979,7 +979,7 @@ connectLoop:
 		}, fbConn.parseDatabaseInfo)
 		if err != nil {
 			_ = fbConn.conn.Close()
-			return nil, newPerDialConnectError("error while trying to get database info", err)
+			return nil, connectConfig.wrapError("error while trying to get database info", err)
 		}
 	}
 
@@ -1412,16 +1412,30 @@ func (fbConn *FbConn) asyncClose() {
 	fbConn.asyncCloseWithTimeout(0)
 }
 
+// Classify the timeout before closing the event channel. Its error handler
+// can cancel ctx even when the network timed out independently. A transport
+// error cannot authorize replaying a command once the exchange has started.
+func (fbConn *FbConn) asyncCloseAfterWrite(ctx context.Context, err error) error {
+	err = operationerror.WithRetry(normalizeTimeoutError(ctx, err), false)
+	fbConn.asyncClose()
+	return err
+}
+
 // A canceled operation may still be running on the server. Close the transport
 // without queuing a disconnect behind it and holding a pool slot during the drain.
 // For an independent network timeout, attempt the usual bounded disconnect.
-func (fbConn *FbConn) asyncCloseAfterRead(ctx context.Context, err error) {
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() && ctx.Err() == nil {
-		fbConn.asyncCloseWithTimeout(cleanupGracePeriod)
-	} else {
-		fbConn.asyncClose()
+func readFailure(ctx context.Context, err error) (time.Duration, error) {
+	readErr := operationerror.WithRetry(normalizeTimeoutError(ctx, err), false)
+	if isNetworkTimeout(err) && ctx.Err() == nil {
+		return cleanupGracePeriod, readErr
 	}
+	return 0, readErr
+}
+
+func (fbConn *FbConn) asyncCloseAfterRead(ctx context.Context, err error) error {
+	timeout, readErr := readFailure(ctx, err)
+	fbConn.asyncCloseWithTimeout(timeout)
+	return readErr
 }
 
 func (fbConn *FbConn) asyncCloseWithTimeout(timeout time.Duration) {
@@ -1741,14 +1755,12 @@ func (fbConn *FbConn) internalPrepareTx(
 			Query:             sql,
 		})
 	}); err != nil {
-		fbConn.asyncClose()
-		return nil, normalizeTimeoutError(ctx, err)
+		return nil, fbConn.asyncCloseAfterWrite(ctx, err)
 	}
 
 	msg, err := fbConn.receiveMessage()
 	if err != nil {
-		fbConn.asyncCloseAfterRead(ctx, err)
-		return nil, normalizeTimeoutError(ctx, err)
+		return nil, fbConn.asyncCloseAfterRead(ctx, err)
 	}
 
 	var statementHandle int
@@ -1765,8 +1777,7 @@ func (fbConn *FbConn) internalPrepareTx(
 
 	msg, err = fbConn.receiveMessage()
 	if err != nil {
-		fbConn.asyncCloseAfterRead(ctx, err)
-		return nil, normalizeTimeoutError(ctx, err)
+		return nil, fbConn.asyncCloseAfterRead(ctx, err)
 	}
 	var deferExecute bool
 	switch m := msg.(type) {
@@ -1790,7 +1801,7 @@ func (fbConn *FbConn) internalPrepareTx(
 	err = fbConn.getInfoStatement(ctx, statementHandle, statementInfo.parseInfo)
 	if err != nil {
 		if fbConn.IsClosed() {
-			return nil, normalizeTimeoutError(ctx, err)
+			return nil, err
 		}
 		if cleanupErr := fbConn.freeStatementHandleLocked(ctx, statementHandle); cleanupErr != nil {
 			return nil, operationerror.Join(err, fmt.Errorf("free statement after prepare error: %w", cleanupErr))
@@ -1957,13 +1968,13 @@ func (fbConn *FbConn) ExecImmediateTx(ctx context.Context, tx *FBTransaction, sq
 
 	msg, err := fbConn.receiveMessage()
 	if err != nil {
-		readErr := normalizeTimeoutError(ctx, err)
+		timeout, readErr := readFailure(ctx, err)
 		if watched {
 			fbConn.contextWatcher.Unwatch()
 		}
+		fbConn.asyncCloseWithTimeout(timeout)
 		fbConn.unlock()
-		fbConn.asyncCloseAfterRead(ctx, err)
-		return operationerror.WithRetry(readErr, false)
+		return readErr
 	}
 
 	switch m := msg.(type) {
@@ -2328,15 +2339,13 @@ func (fbConn *FbConn) getArray(ctx context.Context, tx *FBTransaction, arrayId i
 	if err := fbConn.withWriteLockAndFlush(func() error {
 		return fbConn.client.WriteMessage(&opGetSlice)
 	}); err != nil {
-		fbConn.asyncClose()
-		return nil, normalizeTimeoutError(ctx, err)
+		return nil, fbConn.asyncCloseAfterWrite(ctx, err)
 	}
 
 	msg, err := fbConn.client.ReadSlice(datatype, l)
 
 	if err != nil {
-		fbConn.asyncCloseAfterRead(ctx, err)
-		return nil, normalizeTimeoutError(ctx, err)
+		return nil, fbConn.asyncCloseAfterRead(ctx, err)
 	}
 	if err := fbConn.handleServerMessage(msg); err != nil {
 		return nil, err
@@ -2370,15 +2379,13 @@ func (fbConn *FbConn) putArray(ctx context.Context, tx *FBTransaction, array []b
 	if err := fbConn.withWriteLockAndFlush(func() error {
 		return fbConn.client.WriteMessage(&opPutSlice)
 	}); err != nil {
-		fbConn.asyncClose()
-		return nil, normalizeTimeoutError(ctx, err)
+		return nil, fbConn.asyncCloseAfterWrite(ctx, err)
 	}
 
 	msg, err := fbConn.receiveMessage()
 
 	if err != nil {
-		fbConn.asyncCloseAfterRead(ctx, err)
-		return nil, normalizeTimeoutError(ctx, err)
+		return nil, fbConn.asyncCloseAfterRead(ctx, err)
 	}
 
 	switch m := msg.(type) {
@@ -2570,8 +2577,7 @@ func (rr *ResultReader) NextRow() bool {
 			}
 			return rr.fbConn.flushWithPotentialWriteReadDeadlockLocked()
 		}); err != nil {
-			rr.fbConn.asyncClose()
-			rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(rr.ctx, normalizeConnClosedError(err)))
+			rr.concludeCommand(QueryStatus{}, rr.fbConn.asyncCloseAfterWrite(rr.ctx, normalizeConnClosedError(err)))
 			return false
 		}
 		if fetchCanceled {
@@ -2589,8 +2595,7 @@ func (rr *ResultReader) NextRow() bool {
 
 		msg, err := rr.fbConn.receiveMessage()
 		if err != nil {
-			rr.fbConn.asyncCloseAfterRead(rr.ctx, err)
-			rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(rr.ctx, err))
+			rr.concludeCommand(QueryStatus{}, rr.fbConn.asyncCloseAfterRead(rr.ctx, err))
 			rr.fbConn.contextWatcher.Unwatch()
 			return false
 		}
@@ -2631,8 +2636,7 @@ func (rr *ResultReader) receiveDeferredExecute(fetchSent bool) error {
 	rr.deferredExecute = false
 	msg, err := rr.fbConn.receiveMessage()
 	if err != nil {
-		rr.fbConn.asyncCloseAfterRead(rr.ctx, err)
-		return normalizeTimeoutError(rr.ctx, err)
+		return rr.fbConn.asyncCloseAfterRead(rr.ctx, err)
 	}
 	switch m := msg.(type) {
 	case *fbproto.OpResponse:
@@ -2641,8 +2645,8 @@ func (rr *ResultReader) receiveDeferredExecute(fetchSent bool) error {
 		execErr := error(ErrorResponseToFbError(m))
 		if fetchSent && !rr.fbConn.IsClosed() {
 			if drainErr := rr.fbConn.discardFetchAfterFailedExecute(); drainErr != nil {
-				rr.fbConn.asyncClose()
 				drainErr = normalizeTimeoutError(rr.ctx, drainErr)
+				rr.fbConn.asyncClose()
 				execErr = errors.Join(execErr, fmt.Errorf("drain fetch after failed execute: %w", drainErr))
 			}
 		}
@@ -2689,8 +2693,7 @@ func (rr *ResultReader) finishDeferredExecute(stopOnCancel bool) error {
 	})
 	if err != nil {
 		rr.deferredExecute = false
-		rr.fbConn.asyncClose()
-		return normalizeTimeoutError(rr.ctx, err)
+		return rr.fbConn.asyncCloseAfterWrite(rr.ctx, err)
 	}
 	return rr.receiveDeferredExecute(false)
 }
@@ -2738,8 +2741,7 @@ func (rr *ResultReader) receiveFetchRow() ([][]byte, bool) {
 		err = rr.fbConn.handleServerMessage(msg)
 	}
 	if err != nil {
-		rr.fbConn.asyncCloseAfterRead(rr.ctx, err)
-		rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(rr.ctx, err))
+		rr.concludeCommand(QueryStatus{}, rr.fbConn.asyncCloseAfterRead(rr.ctx, err))
 		return nil, false
 	}
 	switch m := msg.(type) {
@@ -2979,7 +2981,7 @@ func (rr *ResultReader) populateRowsAffected() error {
 	)
 	if err != nil {
 		rr.rowsInfoPopulated = true
-		return normalizeTimeoutError(rr.ctx, err)
+		return err
 	}
 
 	rows := rr.statementDescription.GetAffectedCount()
@@ -3082,9 +3084,7 @@ func (fbConn *FbConn) Ping(ctx context.Context) (err error) {
 
 	msg, err := fbConn.receiveMessage()
 	if err != nil {
-		readErr := normalizeTimeoutError(ctx, err)
-		fbConn.asyncCloseAfterRead(ctx, err)
-		return operationerror.WithRetry(readErr, false)
+		return fbConn.asyncCloseAfterRead(ctx, err)
 	}
 
 	switch m := msg.(type) {
@@ -3380,14 +3380,12 @@ func (fbConn *FbConn) startTransactionTPB(ctx context.Context, tpb []byte, locke
 	if err = fbConn.withWriteLockAndFlush(func() error {
 		return fbConn.client.WriteMessage(&opTransaction)
 	}); err != nil {
-		fbConn.asyncClose()
-		return nil, normalizeTimeoutError(ctx, err)
+		return nil, fbConn.asyncCloseAfterWrite(ctx, err)
 	}
 
 	msg, err := fbConn.receiveMessage()
 	if err != nil {
-		fbConn.asyncCloseAfterRead(ctx, err)
-		return nil, normalizeTimeoutError(ctx, err)
+		return nil, fbConn.asyncCloseAfterRead(ctx, err)
 	}
 
 	switch m := msg.(type) {

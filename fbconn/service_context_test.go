@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/firebirdsql/fbx/fbconn/ctxwatch"
@@ -60,17 +61,19 @@ func TestServiceContextServerError(t *testing.T) {
 		for _, phase := range []string{"start", "output"} {
 			for _, outcome := range []string{"canceled", "deadline", "active"} {
 				t.Run(name+"/"+phase+"/"+outcome, func(t *testing.T) {
-					ctx, interrupt, want := serviceContextTestContext(t, outcome)
-					conn, done := newServiceContextProbe(t, phase, interrupt)
-					err := call(ctx, conn, io.Discard)
-					require.NoError(t, conn.Close(context.Background()))
-					require.NoError(t, <-done)
-					var serverErr *FbError
-					require.ErrorAs(t, err, &serverErr)
-					require.Contains(t, serverErr.GdsCodes, fbproto.Isc_att_shutdown)
-					require.Equal(t, "08003", serverErr.Code)
-					requireServiceContextCause(t, err, want)
-					require.False(t, SafeToRetry(err))
+					synctest.Test(t, func(t *testing.T) {
+						ctx, interrupt, want := serviceContextTestContext(t, outcome)
+						conn, done := newServiceContextProbe(t, phase, interrupt)
+						err := call(ctx, conn, io.Discard)
+						require.NoError(t, conn.Close(context.Background()))
+						require.NoError(t, <-done)
+						var serverErr *FbError
+						require.ErrorAs(t, err, &serverErr)
+						require.Contains(t, serverErr.GdsCodes, fbproto.Isc_att_shutdown)
+						require.Equal(t, "08003", serverErr.Code)
+						requireServiceContextCause(t, err, want)
+						require.False(t, SafeToRetry(err))
+					})
 				})
 			}
 		}
@@ -81,16 +84,18 @@ func TestServiceContextAfterStartDisallowsRetry(t *testing.T) {
 	for name, call := range serviceContextCalls() {
 		for _, outcome := range []string{"canceled", "deadline"} {
 			t.Run(name+"/"+outcome, func(t *testing.T) {
-				ctx, interrupt, want := serviceContextTestContext(t, outcome)
-				conn, done := newServiceContextProbe(t, "after start", nil)
-				// Unwatch runs after the successful start response and before the
-				// first output query. No request is in flight when cancellation occurs.
-				conn.conn.contextWatcher = ctxwatch.NewContextWatcher(&serviceContextHandler{unwatch: interrupt})
-				err := call(ctx, conn, io.Discard)
-				require.NoError(t, conn.Close(context.Background()))
-				require.NoError(t, <-done)
-				requireServiceContextCause(t, err, want)
-				require.False(t, SafeToRetry(err), "the server has already accepted the action")
+				synctest.Test(t, func(t *testing.T) {
+					ctx, interrupt, want := serviceContextTestContext(t, outcome)
+					conn, done := newServiceContextProbe(t, "after start", nil)
+					// Unwatch runs after the successful start response and before the
+					// first output query. No request is in flight when cancellation occurs.
+					conn.conn.contextWatcher = ctxwatch.NewContextWatcher(&serviceContextHandler{unwatch: interrupt})
+					err := call(ctx, conn, io.Discard)
+					require.NoError(t, conn.Close(context.Background()))
+					require.NoError(t, <-done)
+					requireServiceContextCause(t, err, want)
+					require.False(t, SafeToRetry(err), "the server has already accepted the action")
+				})
 			})
 		}
 	}

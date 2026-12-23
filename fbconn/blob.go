@@ -129,14 +129,12 @@ func (fbConn *FbConn) openOrCreateBlob(ctx context.Context, tx *FBTransaction, m
 	if err := fbConn.withWriteLockAndFlush(func() error {
 		return fbConn.client.WriteMessage(msg)
 	}); err != nil {
-		fbConn.asyncClose()
-		return 0, 0, normalizeTimeoutError(ctx, err)
+		return 0, 0, fbConn.asyncCloseAfterWrite(ctx, err)
 	}
 
 	resp, err := fbConn.receiveMessage()
 	if err != nil {
-		fbConn.asyncCloseAfterRead(ctx, err)
-		return 0, 0, normalizeTimeoutError(ctx, err)
+		return 0, 0, fbConn.asyncCloseAfterRead(ctx, err)
 	}
 	switch m := resp.(type) {
 	case *fbproto.OpResponse:
@@ -187,9 +185,7 @@ func (b *remoteBlob) GetSegmentInto(ctx context.Context, dst []byte) (int, bool,
 			Length:     reqLen,
 		})
 	}); err != nil {
-		err = normalizeTimeoutError(ctx, err)
-		b.conn.asyncClose()
-		return 0, false, err
+		return 0, false, b.conn.asyncCloseAfterWrite(ctx, err)
 	}
 
 	copied := 0
@@ -227,8 +223,7 @@ func (b *remoteBlob) GetSegmentInto(ctx context.Context, dst []byte) (int, bool,
 
 	msg, err := b.conn.receiveMessage()
 	if err != nil {
-		b.conn.asyncCloseAfterRead(ctx, err)
-		return 0, false, normalizeTimeoutError(ctx, err)
+		return 0, false, b.conn.asyncCloseAfterRead(ctx, err)
 	}
 	resp, ok := msg.(*fbproto.OpResponse)
 	if !ok {
@@ -290,8 +285,7 @@ func (b *remoteBlob) PutSegments(ctx context.Context, segments [][]byte) (int, e
 			}
 			return nil
 		}); err != nil {
-			b.conn.asyncClose()
-			return written, normalizeTimeoutError(ctx, err)
+			return written, b.conn.asyncCloseAfterWrite(ctx, err)
 		}
 
 		batchWritten, err := b.consumePutSegmentResponses(ctx, batch)
@@ -316,8 +310,7 @@ func (b *remoteBlob) consumePutSegmentResponses(ctx context.Context, segments []
 	for _, segment := range segments {
 		resp, err := b.conn.receiveMessage()
 		if err != nil {
-			readErr := normalizeTimeoutError(ctx, err)
-			b.conn.asyncCloseAfterRead(ctx, err)
+			readErr := b.conn.asyncCloseAfterRead(ctx, err)
 			if firstErr != nil {
 				return written, operationerror.Join(firstErr, readErr)
 			}
@@ -369,14 +362,12 @@ func (b *remoteBlob) PutSegment(ctx context.Context, segment []byte) error {
 			Segment:    segment,
 		})
 	}); err != nil {
-		b.conn.asyncClose()
-		return normalizeTimeoutError(ctx, err)
+		return b.conn.asyncCloseAfterWrite(ctx, err)
 	}
 
 	resp, err := b.conn.receiveMessage()
 	if err != nil {
-		b.conn.asyncCloseAfterRead(ctx, err)
-		return normalizeTimeoutError(ctx, err)
+		return b.conn.asyncCloseAfterRead(ctx, err)
 	}
 	switch m := resp.(type) {
 	case *fbproto.OpResponse:
@@ -426,15 +417,12 @@ func (b *remoteBlob) Seek(ctx context.Context, offset int, seekMode int) (int64,
 			Offset:     offset,
 		})
 	}); err != nil {
-		err = normalizeTimeoutError(ctx, err)
-		b.conn.asyncClose()
-		return 0, err
+		return 0, b.conn.asyncCloseAfterWrite(ctx, err)
 	}
 
 	resp, err := b.conn.receiveMessage()
 	if err != nil {
-		b.conn.asyncCloseAfterRead(ctx, err)
-		return 0, normalizeTimeoutError(ctx, err)
+		return 0, b.conn.asyncCloseAfterRead(ctx, err)
 	}
 	switch m := resp.(type) {
 	case *fbproto.OpResponse:
@@ -484,14 +472,12 @@ func (b *remoteBlob) release(ctx context.Context, msg fbproto.ClientMessage) err
 	if err := b.conn.withWriteLockAndFlush(func() error {
 		return b.conn.client.WriteMessage(msg)
 	}); err != nil {
-		b.conn.asyncClose()
-		return normalizeTimeoutError(ctx, err)
+		return b.conn.asyncCloseAfterWrite(ctx, err)
 	}
 
 	resp, err := b.conn.receiveMessage()
 	if err != nil {
-		b.conn.asyncCloseAfterRead(ctx, err)
-		return normalizeTimeoutError(ctx, err)
+		return b.conn.asyncCloseAfterRead(ctx, err)
 	}
 	switch m := resp.(type) {
 	case *fbproto.OpResponse:
@@ -536,10 +522,7 @@ func (b *remoteBlob) Info(ctx context.Context, items []byte, bufferLength int) (
 		data = buf
 		return nil
 	})
-	if err != nil {
-		return nil, normalizeTimeoutError(ctx, err)
-	}
-	return data, nil
+	return data, err
 }
 
 func (b *remoteBlob) TotalLength(ctx context.Context) (int64, error) {

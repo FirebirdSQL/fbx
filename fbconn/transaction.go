@@ -6,7 +6,6 @@ import (
 	"fmt"
 
 	"github.com/firebirdsql/fbx/fbproto"
-	"github.com/firebirdsql/fbx/internal/operationerror"
 )
 
 type FBTransaction struct {
@@ -48,14 +47,12 @@ func (tx *FBTransaction) Commit(ctx context.Context) error {
 	if err = tx.Connection.withWriteLockAndFlush(func() error {
 		return tx.Connection.client.WriteMessage(&opCommit)
 	}); err != nil {
-		tx.Connection.asyncClose()
-		return operationerror.WithRetry(normalizeTimeoutError(ctx, err), false)
+		return tx.Connection.asyncCloseAfterWrite(ctx, err)
 	}
 
 	msg, err := tx.Connection.receiveMessage()
 	if err != nil {
-		tx.Connection.asyncCloseAfterRead(ctx, err)
-		return operationerror.WithRetry(normalizeTimeoutError(ctx, err), false)
+		return tx.Connection.asyncCloseAfterRead(ctx, err)
 	}
 
 	switch m := msg.(type) {
@@ -104,14 +101,12 @@ func (tx *FBTransaction) Rollback(ctx context.Context) error {
 	if err = tx.Connection.withWriteLockAndFlush(func() error {
 		return tx.Connection.client.WriteMessage(&opRollback)
 	}); err != nil {
-		tx.Connection.asyncClose()
-		return operationerror.WithRetry(normalizeTimeoutError(ctx, err), false)
+		return tx.Connection.asyncCloseAfterWrite(ctx, err)
 	}
 
 	msg, err := tx.Connection.receiveMessage()
 	if err != nil {
-		tx.Connection.asyncCloseAfterRead(ctx, err)
-		return operationerror.WithRetry(normalizeTimeoutError(ctx, err), false)
+		return tx.Connection.asyncCloseAfterRead(ctx, err)
 	}
 	switch m := msg.(type) {
 	case *fbproto.OpResponse:

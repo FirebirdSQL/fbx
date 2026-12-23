@@ -12,9 +12,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
+	"github.com/firebirdsql/fbx/fbconn/ctxwatch"
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -798,4 +800,65 @@ func TestAutocommitLostCommitReplyDoesNotDuplicateRows(t *testing.T) {
 	rows := retryTestCount(t, ctx, admin, table, 1)
 	t.Logf("rows after honoring SafeToRetry=%d", rows)
 	assert.Equal(t, uint32(1), rows, "SQL was repeated after its commit had already succeeded")
+}
+
+func TestNetworkTimeoutBeforeCleanupCancel(t *testing.T) {
+	for _, op := range []string{"StartTransaction", "Commit", "Rollback", "Prepare", "ExecImmediateTx", "Statement.Exec", "Batch.Send", "CreateBlob", "Blob.Info"} {
+		for _, phase := range []string{"write", "read"} {
+			t.Run(op+"/"+phase, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				ioErr := &fbconnError{err: os.ErrDeadlineExceeded, safeToRetry: true}
+				b, wire := newBatchProtocolTest(t, iotest.ErrReader(ioErr))
+				conn := b.st.conn
+				conn.eventChannel = newEventChannel(&serviceContextCloseConn{Conn: &noopConn{}, interrupt: cancel})
+				if phase == "write" {
+					wire.writeErr = ioErr
+				}
+
+				tx := &FBTransaction{Connection: conn, Handle: 42}
+				var err error
+				switch op {
+				case "StartTransaction":
+					_, err = conn.StartTransaction(ctx)
+				case "Commit":
+					err = tx.Commit(ctx)
+				case "Rollback":
+					err = tx.Rollback(ctx)
+				case "Prepare":
+					conn.internalTransaction = tx
+					conn.Encoding = conn.client.Encoding
+					_, err = conn.Prepare(ctx, "update t set v = ?")
+				case "ExecImmediateTx":
+					var commands []int
+					conn.Encoding = conn.client.Encoding
+					conn.contextHandler = &CancelRequestContextWatcherHandler{Conn: conn, sendCancelOperationFunc: func(_ context.Context, kind int) error {
+						commands = append(commands, kind)
+						return nil
+					}}
+					conn.contextWatcher = ctxwatch.NewContextWatcher(conn.contextHandler)
+					err = conn.ExecImmediateTx(ctx, tx, "update t set v = 1")
+					require.Equal(t, []int{fbproto.Fb_cancel_enable, fbproto.Fb_cancel_disable}, commands)
+				case "Statement.Exec":
+					b.st.transaction = tx
+					b.st.Description.StatementInfo.StatementType = fbproto.Isc_info_sql_stmt_update
+					_, err = b.st.Exec(ctx, [][]byte{{0, 0, 0, 1}}).Close()
+				case "Batch.Send":
+					err = b.Send(ctx, [][]byte{{0, 0, 0, 1}})
+					require.True(t, b.HasPending())
+					require.True(t, b.NeedsReset())
+				case "CreateBlob":
+					_, _, err = conn.CreateBlob(ctx, tx, nil)
+				case "Blob.Info":
+					_, err = (&remoteBlob{conn: conn}).Info(ctx, nil, 32)
+				}
+				require.ErrorIs(t, ctx.Err(), context.Canceled)
+				require.ErrorIs(t, err, ioErr)
+				require.NotErrorIs(t, err, context.Canceled)
+				require.True(t, Timeout(err))
+				require.False(t, SafeToRetry(err))
+				require.True(t, conn.IsClosed())
+			})
+		}
+	}
 }

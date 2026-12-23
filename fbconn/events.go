@@ -127,11 +127,9 @@ func (fbConn *FbConn) QueueEvent(ctx context.Context, handle *EventHandle) (err 
 
 	response, err := fbConn.receiveMessage()
 	if err != nil {
-		readErr := normalizeTimeoutError(ctx, err)
 		fbConn.unregisterEventHandle(eventID)
 		handle.clearLocalID()
-		fbConn.asyncCloseAfterRead(ctx, err)
-		return operationerror.WithRetry(readErr, false)
+		return fbConn.asyncCloseAfterRead(ctx, err)
 	}
 
 	switch m := response.(type) {
@@ -205,9 +203,7 @@ func (fbConn *FbConn) CancelEvent(ctx context.Context, handle *EventHandle) erro
 
 	response, err := fbConn.receiveMessage()
 	if err != nil {
-		readErr := normalizeTimeoutError(ctx, err)
-		fbConn.asyncCloseAfterRead(ctx, err)
-		return operationerror.WithRetry(readErr, false)
+		return fbConn.asyncCloseAfterRead(ctx, err)
 	}
 
 	switch m := response.(type) {

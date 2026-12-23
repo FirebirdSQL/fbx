@@ -220,8 +220,7 @@ func (b *Batch) createOnWire(ctx context.Context, parameterBuffer []byte) error 
 			}
 			return b.st.conn.client.WriteMessage(&fbproto.OpPing{})
 		}); err != nil {
-			b.st.conn.asyncClose()
-			return err
+			return b.st.conn.asyncCloseAfterWrite(ctx, err)
 		}
 		created, err := b.receiveTwoGenericResponses(ctx)
 		if created {
@@ -342,8 +341,7 @@ func (b *Batch) Send(ctx context.Context, rows [][]byte) error {
 			}
 			return b.writeBatchSyncMessage()
 		}); err != nil {
-			b.st.conn.asyncClose()
-			return err
+			return b.st.conn.asyncCloseAfterWrite(ctx, err)
 		}
 		_, err := b.receiveTwoGenericResponses(ctx)
 		if err == nil {
@@ -379,8 +377,7 @@ func (b *Batch) Execute(ctx context.Context, tx *FBTransaction) (*BatchCompletio
 				TransactionHandle: execTx.Handle,
 			})
 		}); err != nil {
-			b.st.conn.asyncClose()
-			return err
+			return b.st.conn.asyncCloseAfterWrite(ctx, err)
 		}
 
 		completion, err = b.receiveCompletion(ctx)
@@ -462,8 +459,7 @@ func (b *Batch) sendReleaseOp(ctx context.Context, op int) error {
 			}
 			return b.st.conn.client.WriteMessage(&fbproto.OpPing{})
 		}); err != nil {
-			b.st.conn.asyncClose()
-			return err
+			return b.st.conn.asyncCloseAfterWrite(ctx, err)
 		}
 		released, err := b.receiveTwoGenericResponses(ctx)
 		if released {
@@ -479,8 +475,7 @@ func (b *Batch) sendReleaseOp(ctx context.Context, op int) error {
 func (b *Batch) receiveGenericResponse(ctx context.Context) error {
 	msg, err := b.st.conn.receiveMessage()
 	if err != nil {
-		b.st.conn.asyncCloseAfterRead(ctx, err)
-		return normalizeTimeoutError(ctx, err)
+		return b.st.conn.asyncCloseAfterRead(ctx, err)
 	}
 	switch m := msg.(type) {
 	case *fbproto.OpResponse:
@@ -508,15 +503,17 @@ func (b *Batch) withConn(ctx context.Context, fn func() error) (err error) {
 		return err
 	}
 	defer b.st.conn.unlock()
-	defer func() {
-		if err != nil && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
-			err = operationerror.Join(err, normalizeTimeoutError(ctx, ctx.Err()))
-		}
-	}()
 
 	if err := b.st.conn.beforeRequest(ctx); err != nil {
-		return err
+		return operationerror.WithContext(err, ctx.Err())
 	}
+
+	defer func() {
+		// Network timeouts were classified before closing the connection.
+		if err != nil && ctx.Err() != nil && !Timeout(err) {
+			err = operationerror.WithContext(err, ctx.Err())
+		}
+	}()
 
 	if ctx != context.Background() {
 		select {
@@ -528,14 +525,13 @@ func (b *Batch) withConn(ctx context.Context, fn func() error) (err error) {
 		defer b.st.conn.contextWatcher.Unwatch()
 	}
 
-	return operationerror.WithRetry(normalizeTimeoutError(ctx, fn()), false)
+	return operationerror.WithRetry(fn(), false)
 }
 
 func (b *Batch) receiveCompletion(ctx context.Context) (*BatchCompletion, error) {
 	msg, err := b.st.conn.receiveMessage()
 	if err != nil {
-		b.st.conn.asyncCloseAfterRead(ctx, err)
-		return nil, normalizeTimeoutError(ctx, err)
+		return nil, b.st.conn.asyncCloseAfterRead(ctx, err)
 	}
 
 	switch m := msg.(type) {

@@ -68,6 +68,45 @@ func TestExecCleanupFailureDoesNotAuthorizeRetry(t *testing.T) {
 	testCommittedOperationCleanup(t, false)
 }
 
+type cancelAfterNetworkFailure struct {
+	*fbconn.DeadlineContextWatcherHandler
+	conn   *fbconn.FbConn
+	cancel context.CancelFunc
+}
+
+func (*cancelAfterNetworkFailure) HandleWatch(context.Context) {}
+
+func (h *cancelAfterNetworkFailure) HandleUnwatch() {
+	if h.conn.IsClosed() {
+		h.cancel()
+	}
+}
+
+func TestBatchInsertNetworkTimeoutBeforeCleanupCancel(t *testing.T) {
+	cfg := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
+	observer := mustConnect(t, cfg)
+	t.Cleanup(func() { _ = observer.Close(context.Background()) })
+	skipIfBatchUnsupported(t.Context(), t, observer)
+	table := createBatchInsertTestTable(t, observer)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg.BuildContextWatcherHandler = func(c *fbconn.FbConn) ctxwatch.Handler {
+		return &cancelAfterNetworkFailure{&fbconn.DeadlineContextWatcherHandler{Conn: c.Conn()}, c, cancel}
+	}
+	conn := mustConnect(t, cfg)
+	defer func() { _ = conn.Close(t.Context()) }()
+	source := BatchInsertSlice(1, func(int) ([]any, error) {
+		return []any{1}, conn.FbConn().Conn().SetWriteDeadline(time.Now())
+	})
+	_, err := conn.BatchInsert(ctx, Identifier{table}, []string{"ID"}, source)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.NotErrorIs(t, err, context.Canceled)
+	require.True(t, fbconn.Timeout(err))
+	require.False(t, fbconn.SafeToRetry(err))
+}
+
 func TestQueryCleanupFailureDoesNotAuthorizeRetry(t *testing.T) {
 	testCommittedOperationCleanup(t, true)
 }

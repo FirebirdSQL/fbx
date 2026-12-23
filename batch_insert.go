@@ -148,13 +148,17 @@ func (b *batchInsert) run(ctx context.Context) (affected int64, err error) {
 	sourceRead := false
 	defer func() {
 		ctxErr := ctx.Err()
+		if ctxErr != nil && !b.conn.IsClosed() {
+			// A source error can coincide with cancellation. A failed exchange
+			// already classified its error before closing the connection.
+			err = operationerror.WithContext(err, ctxErr)
+		}
 		cleanupErr := batch.Close(ctx)
 		if ctxErr != nil && errors.Is(err, ctxErr) && errors.Is(cleanupErr, ctxErr) && !b.conn.IsClosed() {
 			b.conn.die()
 		} else {
 			err = b.conn.finishExecCleanup(ctx, err, cleanupErr)
 		}
-		err = operationerror.WithContext(err, ctxErr)
 		if sourceRead {
 			// Even a failed Next may advance the source. Repeating the call
 			// with the same source cannot replay the original rows reliably.
