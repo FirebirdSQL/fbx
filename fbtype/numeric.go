@@ -158,6 +158,10 @@ func (n *Numeric) toTruncatedBigInt() (*big.Int, error) {
 
 func parseDecimalMantissa(str string) (n *big.Int, exp int32, err error) {
 	idx := strings.IndexByte(str, '.')
+	// Removing a leading dot must not turn a misplaced sign into a leading sign.
+	if idx == 0 && len(str) > 1 && (str[1] == '-' || str[1] == '+') {
+		return nil, 0, fmt.Errorf("%s is not a number", str)
+	}
 
 	if idx == -1 {
 		for len(str) > 1 && str[len(str)-1] == '0' && str[len(str)-2] != '-' && str[len(str)-2] != '+' {
