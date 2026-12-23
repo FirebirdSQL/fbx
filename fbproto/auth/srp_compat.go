@@ -135,28 +135,10 @@ func newSrpAuthPlugin(name string) (*SrpAuthPlugin, error) {
 		return nil, err
 	}
 
-	public, private, err := engine.GenerateClientValues(nil)
-	if err != nil {
-		return nil, err
-	}
-
-	return &SrpAuthPlugin{
-		variant:      name,
-		engine:       engine,
-		ClientPublic: public,
-		ClientSecret: private,
-	}, nil
-}
-
-func newDeferredSrpAuthPlugin(name string) *SrpAuthPlugin {
-	engine, err := newSRPEngine(name)
-	if err != nil {
-		panic(err)
-	}
 	return &SrpAuthPlugin{
 		variant: name,
 		engine:  engine,
-	}
+	}, nil
 }
 
 func (p *SrpAuthPlugin) ensureClientKeys() {

@@ -40,10 +40,20 @@ func BenchmarkAuthManagerFallbackSrp(b *testing.B) {
 	}
 }
 
-func TestNewAuthManagerGeneratesKeysOnlyForFirstSrpPlugin(t *testing.T) {
+func TestNewAuthManagerDoesNotGenerateSrpKeys(t *testing.T) {
 	m, err := NewAuthManager(PluginConfig{User: "user", Password: "secret"}, nil)
 	require.NoError(t, err)
 
+	for _, plugin := range m.plugins {
+		srp, ok := plugin.(*SrpAuthPlugin)
+		if !ok {
+			continue
+		}
+		require.Nil(t, srp.ClientPublic, srp.Name())
+		require.Nil(t, srp.ClientSecret, srp.Name())
+	}
+
+	require.NotNil(t, m.BeginHandshake())
 	first := m.plugins[0].(*SrpAuthPlugin)
 	require.Equal(t, "Srp256", first.Name())
 	require.NotNil(t, first.ClientPublic)
@@ -78,7 +88,7 @@ func TestSetCurrentPluginGeneratesFallbackSrpKeysOnce(t *testing.T) {
 
 	selected, err := m.SetCurrentPlugin("Srp")
 	require.NoError(t, err)
-	require.Equal(t, fallback, selected)
+	fallback = selected.(*SrpAuthPlugin)
 	require.Nil(t, fallback.ClientPublic)
 	require.Nil(t, fallback.ClientSecret)
 
@@ -121,13 +131,17 @@ func TestRestrictToServerPluginsGeneratesFallbackSrpKeysOnHandleServerData(t *te
 	require.NotNil(t, fallback.ClientSecret)
 }
 
-func TestNewSrp256AuthPluginGeneratesKeysImmediately(t *testing.T) {
+func TestNewSrp256AuthPluginDefersKeyGeneration(t *testing.T) {
 	plugin := NewSrp256AuthPlugin()
+	require.Nil(t, plugin.ClientPublic)
+	require.Nil(t, plugin.ClientSecret)
+
+	require.NotEmpty(t, plugin.InitialClientData())
 	require.NotNil(t, plugin.ClientPublic)
 	require.NotNil(t, plugin.ClientSecret)
 }
 
-func TestNewAuthManagerAppliesConstructorOptionsToDeferredPluginWithoutGeneratingKeys(t *testing.T) {
+func TestNewAuthManagerAppliesConstructorOptionsToFallbackPluginWithoutGeneratingKeys(t *testing.T) {
 	called := false
 	conf := PluginConfig{
 		User:     "user",

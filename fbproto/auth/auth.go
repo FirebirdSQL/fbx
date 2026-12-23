@@ -160,11 +160,7 @@ func NewAuthManager(conf PluginConfig, pluginNames []string) (*AuthManager, erro
 			continue
 		}
 
-		createPlugin := createAuthPlugin
-		if len(plugins) > 0 {
-			createPlugin = createDeferredAuthPlugin
-		}
-		plugin, err := createPlugin(trimmed, conf)
+		plugin, err := createAuthPlugin(trimmed, conf)
 		if err != nil {
 			return nil, err
 		}
@@ -209,9 +205,9 @@ func (m *AuthManager) BuildList() string {
 }
 
 // SetCurrentPlugin switches the active plugin to the server-selected name.
-// An unused fallback SRP plugin is reused so its keys are generated on first
-// use. A plugin that already holds handshake keys is recreated so state from
-// the previous attempt cannot leak into the new authentication flow.
+// When switching away from another plugin, it recreates the plugin instance so
+// per-plugin handshake state from the previous attempt cannot leak into the new
+// authentication flow.
 func (m *AuthManager) SetCurrentPlugin(name string) (AuthPlugin, error) {
 	if plugin := m.GetCurrentPlugin(); plugin != nil {
 		for _, advertised := range plugin.Advertise() {
@@ -224,10 +220,6 @@ func (m *AuthManager) SetCurrentPlugin(name string) (AuthPlugin, error) {
 	for idx, plugin := range m.plugins {
 		for _, advertised := range plugin.Advertise() {
 			if strings.EqualFold(advertised, name) {
-				if srp, ok := plugin.(*SrpAuthPlugin); ok && (srp.ClientPublic == nil || srp.ClientSecret == nil) {
-					m.current = idx
-					return plugin, nil
-				}
 				fresh, err := createAuthPlugin(plugin.Name(), m.pluginConfig)
 				if err == nil {
 					plugin = fresh
@@ -394,23 +386,6 @@ func createAuthPlugin(name string, conf PluginConfig) (AuthPlugin, error) {
 		return nil, &UnsupportedPluginError{Name: name}
 	}
 	return constructor(conf), nil
-}
-
-func createDeferredAuthPlugin(name string, conf PluginConfig) (AuthPlugin, error) {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "srp":
-		return newDeferredSrpAuthPlugin(srpNameClassic), nil
-	case "srp256":
-		return newDeferredSrpAuthPlugin(srpNameSHA256), nil
-	case "srp224":
-		return newDeferredSrpAuthPlugin(srpNameSHA224), nil
-	case "srp384":
-		return newDeferredSrpAuthPlugin(srpNameSHA384), nil
-	case "srp512":
-		return newDeferredSrpAuthPlugin(srpNameSHA512), nil
-	default:
-		return createAuthPlugin(name, conf)
-	}
 }
 
 // applyAuthPluginsOptions applies functional options to plugin
