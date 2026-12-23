@@ -823,16 +823,30 @@ func ParseInt128(s string) (Int128, error) {
 	return Int128{Int: v, Valid: true}, nil
 }
 
+func int128FitsInt64(hi, lo uint64) bool {
+	return (hi == 0 && lo <= math.MaxInt64) || (hi == ^uint64(0) && lo >= 0x8000000000000000)
+}
+
 func int128SetFromBinary(dst *big.Int, src []byte) error {
 	r := fbio.NewReader(src)
-	b := r.Bytes(16)
+	hi := r.Uint64BE()
+	lo := r.Uint64BE()
 	if err := r.Finish(); err != nil {
 		return fmt.Errorf("int128: %w", err)
 	}
+	if int128FitsInt64(hi, lo) {
+		dst.SetInt64(int64(lo))
+		return nil
+	}
 
-	dst.SetBytes(b)
+	return int128SetFromBinaryWide(dst, src)
+}
 
-	if b[0]&0x80 != 0 {
+// int128SetFromBinaryWide decodes a validated 16-byte INT128 wire value that
+// does not fit in int64. The caller must already have checked wire length.
+func int128SetFromBinaryWide(dst *big.Int, src []byte) error {
+	dst.SetBytes(src)
+	if src[0]&0x80 != 0 {
 		dst.Sub(dst, int128TwoPow128)
 	}
 
@@ -880,16 +894,7 @@ func int128FitsInt64FromBinary(src []byte) (int64, bool, error) {
 		return 0, false, fmt.Errorf("int128: %w", err)
 	}
 
-	signBit := loU >> 63
-
-	if signBit == 0 {
-		if hiU == 0 {
-			return int64(loU), true, nil
-		}
-		return 0, false, nil
-	}
-
-	if hiU == ^uint64(0) {
+	if int128FitsInt64(hiU, loU) {
 		return int64(loU), true, nil
 	}
 

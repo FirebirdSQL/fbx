@@ -12,10 +12,32 @@ import (
 	"strings"
 
 	"github.com/firebirdsql/fbx/fbproto"
-	"github.com/firebirdsql/fbx/internal/fbio"
 )
 
 var big10 *big.Int = big.NewInt(10)
+
+// int64Pow10[n] is 10^n for n in 0..18. 10^19 does not fit in int64.
+var int64Pow10 = [...]int64{
+	1,
+	10,
+	100,
+	1_000,
+	10_000,
+	100_000,
+	1_000_000,
+	10_000_000,
+	100_000_000,
+	1_000_000_000,
+	10_000_000_000,
+	100_000_000_000,
+	1_000_000_000_000,
+	10_000_000_000_000,
+	100_000_000_000_000,
+	1_000_000_000_000_000,
+	10_000_000_000_000_000,
+	100_000_000_000_000_000,
+	1_000_000_000_000_000_000,
+}
 
 const maxNumericScale int32 = 38
 
@@ -577,8 +599,21 @@ func (p scanPlanBinaryNumericToFloat64Ptr) Scan(src []byte, dst any) error {
 		return fmt.Errorf("cannot scan NULL into %T", dst)
 	}
 
+	coeff, scale, fits, err := decodeNumericWireInt64(src, p.typeMetadata)
+	if err != nil {
+		return err
+	}
+	if fits {
+		f, err := parseScaledInt64Float(coeff, scale)
+		if err != nil {
+			return err
+		}
+		*fPtr = f
+		return nil
+	}
+
 	var n Numeric
-	if err := decodeNumericBinaryFBForScan(&n, src, p.typeMetadata); err != nil {
+	if err := decodeNumericBinaryFBWide(&n, src, scale); err != nil {
 		return err
 	}
 
@@ -605,21 +640,29 @@ func (p scanPlanBinaryNumericToInt64Ptr) Scan(src []byte, dst any) error {
 		return fmt.Errorf("cannot scan NULL into %T", dst)
 	}
 
-	var n Numeric
-	if err := decodeNumericBinaryFBForScan(&n, src, p.typeMetadata); err != nil {
-		return err
-	}
-
-	bigInt, err := n.toBigInt()
+	coeff, scale, fits, err := decodeNumericWireInt64(src, p.typeMetadata)
 	if err != nil {
 		return err
 	}
-
-	if !bigInt.IsInt64() {
-		return fmt.Errorf("%v is out of range for int64", bigInt)
+	if fits {
+		v, err := int64FromWireCoefficient(coeff, scale)
+		if err != nil {
+			return err
+		}
+		*iPtr = v
+		return nil
 	}
 
-	*iPtr = bigInt.Int64()
+	var n Numeric
+	if err := decodeNumericBinaryFBWide(&n, src, scale); err != nil {
+		return err
+	}
+
+	v, err := int64FromNumeric(n)
+	if err != nil {
+		return err
+	}
+	*iPtr = v
 	return nil
 }
 
@@ -684,8 +727,20 @@ func (p scanPlanBinaryNumericToFloat64Scanner) Scan(src []byte, dst any) error {
 		return scanner.ScanFloat64(Float8{})
 	}
 
+	coeff, scale, fits, err := decodeNumericWireInt64(src, p.typeMetadata)
+	if err != nil {
+		return err
+	}
+	if fits {
+		f, err := parseScaledInt64Float(coeff, scale)
+		if err != nil {
+			return err
+		}
+		return scanner.ScanFloat64(Float8{Float64: f, Valid: true})
+	}
+
 	var n Numeric
-	if err := decodeNumericBinaryFBForScan(&n, src, p.typeMetadata); err != nil {
+	if err := decodeNumericBinaryFBWide(&n, src, scale); err != nil {
 		return err
 	}
 
@@ -711,21 +766,28 @@ func (p scanPlanBinaryNumericToInt64Scanner) Scan(src []byte, dst any) error {
 		return scanner.ScanInt64(Int8{})
 	}
 
-	var n Numeric
-	if err := decodeNumericBinaryFBForScan(&n, src, p.typeMetadata); err != nil {
-		return err
-	}
-
-	bigInt, err := n.toBigInt()
+	coeff, scale, fits, err := decodeNumericWireInt64(src, p.typeMetadata)
 	if err != nil {
 		return err
 	}
-
-	if !bigInt.IsInt64() {
-		return fmt.Errorf("%v is out of range for int64", bigInt)
+	if fits {
+		v, err := int64FromWireCoefficient(coeff, scale)
+		if err != nil {
+			return err
+		}
+		return scanner.ScanInt64(Int8{Int64: v, Valid: true})
 	}
 
-	return scanner.ScanInt64(Int8{Int64: bigInt.Int64(), Valid: true})
+	var n Numeric
+	if err := decodeNumericBinaryFBWide(&n, src, scale); err != nil {
+		return err
+	}
+
+	v, err := int64FromNumeric(n)
+	if err != nil {
+		return err
+	}
+	return scanner.ScanInt64(Int8{Int64: v, Valid: true})
 }
 
 type scanPlanBinaryNumericToTextScanner struct {
@@ -742,8 +804,16 @@ func (p scanPlanBinaryNumericToTextScanner) Scan(src []byte, dst any) error {
 		return scanner.ScanText(Text{})
 	}
 
+	coeff, scale, fits, err := decodeNumericWireInt64(src, p.typeMetadata)
+	if err != nil {
+		return err
+	}
+	if fits {
+		return scanner.ScanText(Text{String: formatScaledInt64(coeff, scale), Valid: true})
+	}
+
 	var n Numeric
-	if err := decodeNumericBinaryFBForScan(&n, src, p.typeMetadata); err != nil {
+	if err := decodeNumericBinaryFBWide(&n, src, scale); err != nil {
 		return err
 	}
 
@@ -769,8 +839,17 @@ func (p scanPlanBinaryNumericToString) Scan(src []byte, dst any) error {
 		return fmt.Errorf("cannot scan NULL into *string")
 	}
 
+	coeff, scale, fits, err := decodeNumericWireInt64(src, p.typeMetadata)
+	if err != nil {
+		return err
+	}
+	if fits {
+		*s = formatScaledInt64(coeff, scale)
+		return nil
+	}
+
 	var n Numeric
-	if err := decodeNumericBinaryFBForScan(&n, src, p.typeMetadata); err != nil {
+	if err := decodeNumericBinaryFBWide(&n, src, scale); err != nil {
 		return err
 	}
 
@@ -784,8 +863,16 @@ func (c NumericCodec) DecodeDatabaseSQLValue(m *Map, typeMetadata TypeMetadata, 
 		return nil, nil
 	}
 
+	coeff, scale, fits, err := decodeNumericWireInt64(src, typeMetadata)
+	if err != nil {
+		return nil, err
+	}
+	if fits {
+		return formatScaledInt64(coeff, scale), nil
+	}
+
 	var n Numeric
-	err := codecScan(c, m, typeMetadata, src, &n)
+	err = codecScan(c, m, typeMetadata, src, &n)
 	if err != nil {
 		return nil, err
 	}
@@ -818,25 +905,14 @@ func DecodeNumericBinaryFB(dst *Numeric, src []byte, scale int32) error {
 		return err
 	}
 
-	var bigInt *big.Int
+	z := new(big.Int)
 	switch len(src) {
 	case 4:
-		bits, err := fbio.Uint32BEExact(src)
-		if err != nil {
-			*dst = Numeric{}
-			return fmt.Errorf("numeric: %w", err)
-		}
-		bigInt = big.NewInt(int64(int32(bits)))
+		z.SetInt64(int64(int32(binary.BigEndian.Uint32(src))))
 	case 8:
-		bits, err := fbio.Uint64BEExact(src)
-		if err != nil {
-			*dst = Numeric{}
-			return fmt.Errorf("numeric: %w", err)
-		}
-		bigInt = big.NewInt(int64(bits))
+		z.SetInt64(int64(binary.BigEndian.Uint64(src)))
 	case 16:
-		bigInt = new(big.Int)
-		if err := int128SetFromBinary(bigInt, src); err != nil {
+		if err := int128SetFromBinary(z, src); err != nil {
 			*dst = Numeric{}
 			return err
 		}
@@ -846,17 +922,16 @@ func DecodeNumericBinaryFB(dst *Numeric, src []byte, scale int32) error {
 	}
 
 	*dst = Numeric{
-		Int:   bigInt,
+		Int:   z,
 		Exp:   scale,
 		Valid: true,
 	}
 	return nil
 }
 
-func decodeNumericBinaryFBForScan(dst *Numeric, src []byte, typeMetadata TypeMetadata) error {
-	if err := validateNumericTypeMetadata(typeMetadata); err != nil {
-		*dst = Numeric{}
-		return err
+func decodeNumericWireInt64(src []byte, typeMetadata TypeMetadata) (coeff int64, scale int32, fitsInt64 bool, err error) {
+	if err = validateNumericTypeMetadata(typeMetadata); err != nil {
+		return 0, 0, false, err
 	}
 
 	storageLength := typeMetadata.Length
@@ -866,31 +941,144 @@ func decodeNumericBinaryFBForScan(dst *Numeric, src []byte, typeMetadata TypeMet
 		expectedWireLength = 4
 	case 4, 8, 16:
 	default:
-		*dst = Numeric{}
-		return fmt.Errorf("unsupported numeric storage length: %d", storageLength)
+		return 0, 0, false, fmt.Errorf("unsupported numeric storage length: %d", storageLength)
 	}
 
 	if len(src) != expectedWireLength {
-		*dst = Numeric{}
-		return fmt.Errorf(
+		return 0, 0, false, fmt.Errorf(
 			"invalid wire length %d for numeric storage length %d: expected %d",
 			len(src), storageLength, expectedWireLength,
 		)
 	}
+	if err = validateNumericScale(typeMetadata.Scale); err != nil {
+		return 0, 0, false, err
+	}
 
-	if err := DecodeNumericBinaryFB(dst, src, typeMetadata.Scale); err != nil {
+	switch storageLength {
+	case 2:
+		v := int32(binary.BigEndian.Uint32(src))
+		if v < math.MinInt16 || v > math.MaxInt16 {
+			return 0, 0, false, fmt.Errorf("numeric coefficient %d is out of range for SMALLINT storage", v)
+		}
+		return int64(v), typeMetadata.Scale, true, nil
+	case 4:
+		return int64(int32(binary.BigEndian.Uint32(src))), typeMetadata.Scale, true, nil
+	case 8:
+		return int64(binary.BigEndian.Uint64(src)), typeMetadata.Scale, true, nil
+	default:
+		hi := binary.BigEndian.Uint64(src[:8])
+		lo := binary.BigEndian.Uint64(src[8:])
+		if int128FitsInt64(hi, lo) {
+			return int64(lo), typeMetadata.Scale, true, nil
+		}
+		return 0, typeMetadata.Scale, false, nil
+	}
+}
+
+func decodeNumericBinaryFBForScan(dst *Numeric, src []byte, typeMetadata TypeMetadata) error {
+	coeff, scale, fits, err := decodeNumericWireInt64(src, typeMetadata)
+	if err != nil {
+		*dst = Numeric{}
+		return err
+	}
+	if fits {
+		*dst = Numeric{Int: big.NewInt(coeff), Exp: scale, Valid: true}
+		return nil
+	}
+	return decodeNumericBinaryFBWide(dst, src, scale)
+}
+
+// decodeNumericBinaryFBWide decodes an INT128 wire numeric coefficient that
+// does not fit in int64. Callers must have already run decodeNumericWireInt64.
+func decodeNumericBinaryFBWide(dst *Numeric, src []byte, scale int32) error {
+	z := new(big.Int)
+	if err := int128SetFromBinaryWide(z, src); err != nil {
+		*dst = Numeric{}
 		return err
 	}
 
-	if storageLength == 2 {
-		coefficient := dst.Int.Int64()
-		if coefficient < math.MinInt16 || coefficient > math.MaxInt16 {
-			*dst = Numeric{}
-			return fmt.Errorf("numeric coefficient %d is out of range for SMALLINT storage", coefficient)
+	*dst = Numeric{
+		Int:   z,
+		Exp:   scale,
+		Valid: true,
+	}
+	return nil
+}
+
+func int64FromNumeric(n Numeric) (int64, error) {
+	bigInt, err := n.toBigInt()
+	if err != nil {
+		return 0, err
+	}
+	if !bigInt.IsInt64() {
+		return 0, fmt.Errorf("%v is out of range for int64", bigInt)
+	}
+	return bigInt.Int64(), nil
+}
+
+func int64FromWireCoefficient(coeff int64, scale int32) (int64, error) {
+	if scale == 0 {
+		return coeff, nil
+	}
+	return divPow10ExactInt64(coeff, -scale)
+}
+
+func divPow10ExactInt64(coeff int64, places int32) (int64, error) {
+	if places <= 0 {
+		return coeff, nil
+	}
+	if places >= int32(len(int64Pow10)) {
+		if coeff != 0 {
+			return 0, fmt.Errorf("numeric value cannot be represented exactly with scale %d", int32(0))
 		}
+		return 0, nil
+	}
+	pow := int64Pow10[places]
+	if coeff%pow != 0 {
+		return 0, fmt.Errorf("numeric value cannot be represented exactly with scale %d", int32(0))
+	}
+	return coeff / pow, nil
+}
+
+func parseScaledInt64Float(coeff int64, scale int32) (float64, error) {
+	var buf [40]byte
+	out := strconv.AppendInt(buf[:0], coeff, 10)
+	if scale != 0 {
+		out = append(out, 'e')
+		out = strconv.AppendInt(out, int64(scale), 10)
+	}
+	return strconv.ParseFloat(string(out), 64)
+}
+
+func formatScaledInt64(coeff int64, scale int32) string {
+	var digitsBuf [20]byte
+	digits := strconv.AppendInt(digitsBuf[:0], coeff, 10)
+
+	var buf [64]byte
+	out := buf[:0]
+	if scale == 0 {
+		return string(append(out, digits...))
 	}
 
-	return nil
+	negative := digits[0] == '-'
+	if negative {
+		digits = digits[1:]
+		out = append(out, '-')
+	}
+	frac := int(-scale)
+	if len(digits) <= frac {
+		out = append(out, '0', '.')
+		for i := len(digits); i < frac; i++ {
+			out = append(out, '0')
+		}
+		out = append(out, digits...)
+		return string(out)
+	}
+	split := len(digits) - frac
+	out = append(out, digits[:split]...)
+	out = append(out, '.')
+	out = append(out, digits[split:]...)
+	return string(out)
 }
 
 // EncodeNumericBinaryFB appends the Firebird binary encoding of n to buf.
