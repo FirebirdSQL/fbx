@@ -471,18 +471,19 @@ func (st *Statement) internalClose(ctx context.Context, closeOption int) error {
 		defer st.conn.contextWatcher.Unwatch()
 	}
 
-	if err = st.conn.client.WriteMessage(&fbproto.OpFreeStatement{StatementHandle: st.Description.StatementHandle, Option: closeOption}); err != nil {
-		st.conn.asyncClose()
-		return err
+	writeFreeStatement := func() error {
+		return st.conn.client.WriteMessage(&fbproto.OpFreeStatement{StatementHandle: st.Description.StatementHandle, Option: closeOption})
 	}
-
 	if closeOption == fbproto.DSQL_drop {
-		if err = st.conn.flushWithPotentialWriteReadDeadlock(); err != nil {
+		if err = st.conn.withWriteLockAndFlush(writeFreeStatement); err != nil {
 			st.conn.asyncClose()
 			st.cursorTransaction = nil
 			st.closed = true
 			return err
 		}
+	} else if err = st.conn.withWriteLock(writeFreeStatement); err != nil {
+		st.conn.asyncClose()
+		return err
 	}
 
 	st.cursorTransaction = nil
@@ -507,14 +508,12 @@ func (st *Statement) deallocateLocked(ctx context.Context) error {
 	if st.conn.IsClosed() {
 		return ErrConnClosed
 	}
-	if err := st.conn.client.WriteMessage(&fbproto.OpFreeStatement{
-		StatementHandle: st.Description.StatementHandle,
-		Option:          fbproto.DSQL_drop,
+	if err := st.conn.withWriteLockAndFlush(func() error {
+		return st.conn.client.WriteMessage(&fbproto.OpFreeStatement{
+			StatementHandle: st.Description.StatementHandle,
+			Option:          fbproto.DSQL_drop,
+		})
 	}); err != nil {
-		st.conn.asyncClose()
-		return err
-	}
-	if err := st.conn.flushWithPotentialWriteReadDeadlock(); err != nil {
 		st.conn.asyncClose()
 		st.cursorTransaction = nil
 		st.closed = true

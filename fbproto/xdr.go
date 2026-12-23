@@ -16,7 +16,8 @@ type XDRReader struct {
 }
 
 type XDRWriter struct {
-	writer io.Writer
+	writer  io.Writer
+	scratch [8]byte
 }
 
 func NewXDRReader(r io.Reader) *XDRReader {
@@ -188,21 +189,18 @@ func (x *XDRWriter) WriteBytes(buf []byte) error {
 }
 
 func (x *XDRWriter) WriteInt32(i int) error {
-	buf := make([]byte, 4)
-	binary.BigEndian.PutUint32(buf, uint32(i))
-	return x.WriteBytes(buf)
+	binary.BigEndian.PutUint32(x.scratch[:4], uint32(i))
+	return x.WriteBytes(x.scratch[:4])
 }
 
 func (x *XDRWriter) WriteUInt32(i uint) error {
-	buf := make([]byte, 4)
-	binary.BigEndian.PutUint32(buf, uint32(i))
-	return x.WriteBytes(buf)
+	binary.BigEndian.PutUint32(x.scratch[:4], uint32(i))
+	return x.WriteBytes(x.scratch[:4])
 }
 
 func (x *XDRWriter) WriteInt64(i int64) error {
-	buf := make([]byte, 8)
-	binary.BigEndian.PutUint64(buf, uint64(i))
-	return x.WriteBytes(buf)
+	binary.BigEndian.PutUint64(x.scratch[:], uint64(i))
+	return x.WriteBytes(x.scratch[:])
 }
 
 func (x *XDRWriter) WriteBuffer(buf []byte) error {
@@ -222,8 +220,15 @@ func (x *XDRWriter) WriteBuffer(buf []byte) error {
 	return x.WritePadding((4 - n) & 3)
 }
 
-func (x *XDRWriter) WritePadding(len int) error {
-	return x.WriteBytes(make([]byte, len))
+func (x *XDRWriter) WritePadding(ln int) error {
+	if ln <= 0 {
+		return nil
+	}
+	if ln <= len(x.scratch) {
+		clear(x.scratch[:ln])
+		return x.WriteBytes(x.scratch[:ln])
+	}
+	return x.WriteCustomPadding(ln, 0)
 }
 
 const paddingBlockSize = 1024
