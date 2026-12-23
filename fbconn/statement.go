@@ -232,7 +232,7 @@ func (st *Statement) ExecTx(ctx context.Context, tx *FBTransaction, paramValues 
 		return rr
 	}
 
-	if err := st.conn.beforeRequest(); err != nil {
+	if err := st.conn.beforeRequest(ctx); err != nil {
 		rr.concludeCommand(QueryStatus{}, err)
 		rr.closed = true
 		st.conn.unlock()
@@ -360,7 +360,7 @@ func (st *Statement) internalExecTx(ctx context.Context, tx *FBTransaction, rr *
 
 	msg, err := st.conn.receiveMessage()
 	if err != nil {
-		st.conn.asyncCloseAfterRead(err)
+		st.conn.asyncCloseAfterRead(ctx, err)
 		rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(ctx, err))
 		rr.closed = true
 		return rr
@@ -382,7 +382,7 @@ func (st *Statement) internalExecTx(ctx context.Context, tx *FBTransaction, rr *
 				err = fmt.Errorf("unexpected SQL response message count: %d", r.Messages)
 			}
 			if err != nil {
-				st.conn.asyncCloseAfterRead(err)
+				st.conn.asyncCloseAfterRead(ctx, err)
 				rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(ctx, err))
 				rr.closed = true
 				return rr
@@ -457,7 +457,7 @@ func (st *Statement) internalClose(ctx context.Context, closeOption int) error {
 	}
 	defer st.conn.unlock()
 
-	if err = st.conn.beforeRequest(); err != nil {
+	if err = st.conn.beforeRequest(ctx); err != nil {
 		return err
 	}
 
@@ -471,22 +471,22 @@ func (st *Statement) internalClose(ctx context.Context, closeOption int) error {
 		defer st.conn.contextWatcher.Unwatch()
 	}
 
-	if err = st.conn.client.WriteMessage(&fbproto.OpFreeStatement{StatementHandle: st.Description.StatementHandle, Option: closeOption}); err != nil {
-		st.conn.asyncClose()
-		return err
-	}
-
-	if closeOption == fbproto.DSQL_drop {
-		if err = st.conn.flushWithPotentialWriteReadDeadlock(); err != nil {
-			st.conn.asyncClose()
-			st.cursorTransaction = nil
-			st.closed = true
+	err = st.conn.withWriteLock(func() error {
+		if err := st.conn.client.WriteMessage(&fbproto.OpFreeStatement{StatementHandle: st.Description.StatementHandle, Option: closeOption}); err != nil {
 			return err
 		}
+		st.cursorTransaction = nil
+		if closeOption == fbproto.DSQL_drop {
+			st.closed = true
+			return st.conn.flushWithPotentialWriteReadDeadlockLocked()
+		}
+		return nil
+	})
+	if err != nil {
+		st.conn.asyncClose()
+		return normalizeTimeoutError(ctx, err)
 	}
 
-	st.cursorTransaction = nil
-	st.closed = closeOption == fbproto.DSQL_drop
 	if st.closed {
 		delete(st.conn.activeStatements, st)
 	}

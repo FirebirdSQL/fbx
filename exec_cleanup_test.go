@@ -3,12 +3,14 @@ package fbx
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/firebirdsql/fbx/fbconn"
 	"github.com/firebirdsql/fbx/fbconn/ctxwatch"
+	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -107,6 +109,55 @@ func testCommittedOperationCleanup(t *testing.T, query bool) {
 	t.Logf("committed rows=%d; retry=%t; error=%v", count, fbconn.SafeToRetry(err), err)
 }
 
+func TestCanceledRowsCloseDoesNotCommitReturningInsert(t *testing.T) {
+	dsn := os.Getenv("FBX_TEST_DATABASE")
+	if dsn == "" {
+		t.Skip("FBX_TEST_DATABASE is not configured")
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 15*time.Second)
+	defer stop()
+	config := mustParseConfig(t, dsn)
+	config.Autocommit = true
+	config.DefaultQueryExecMode = QueryExecModeExec
+	observer := mustConnect(t, config)
+	defer func() { _ = observer.Close(ctx) }()
+	table := fmt.Sprintf("FBX_CANCEL_%x", time.Now().UnixNano())
+	_, err := observer.Exec(ctx, "create table "+table+" (id integer primary key)")
+	require.NoError(t, err)
+	defer func() {
+		_, err := observer.Exec(ctx, "drop table "+table)
+		assert.NoError(t, err)
+	}()
+
+	// Let Close finish receiving the affected-row count even after cancel.
+	// This exercises cancellation at the subsequent implicit commit.
+	config = config.Copy()
+	config.BuildContextWatcherHandler = func(conn *fbconn.FbConn) ctxwatch.Handler {
+		return &fbconn.DeadlineContextWatcherHandler{Conn: conn.Conn(), DeadlineDelay: 5 * time.Second}
+	}
+	conn := mustConnect(t, config)
+	defer func() { _ = conn.Close(ctx) }()
+	queryCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	rows, err := conn.Query(queryCtx, "insert into "+table+" (id) values (1) returning id")
+	require.NoError(t, err)
+	defer rows.Close()
+	require.True(t, rows.Next())
+	var id int
+	require.NoError(t, rows.Scan(&id))
+	require.Equal(t, 1, id)
+
+	cancel()
+	rows.Close()
+	assert.ErrorIs(t, rows.Err(), context.Canceled)
+	assert.False(t, fbconn.SafeToRetry(rows.Err()))
+	assert.True(t, conn.IsClosed())
+
+	// Inserting the same key proves that Firebird rolled back the first INSERT.
+	_, err = observer.Exec(ctx, "insert into "+table+" (id) values (1)")
+	require.NoError(t, err)
+}
+
 func TestBeginFuncCanceledCommitDoesNotAuthorizeCallbackRetry(t *testing.T) {
 	if os.Getenv("FBX_TEST_DATABASE") == "" {
 		t.Skip("FBX_TEST_DATABASE is not configured")
@@ -147,4 +198,159 @@ func TestBeginFuncCanceledCommitDoesNotAuthorizeCallbackRetry(t *testing.T) {
 	require.NoError(t, conn.QueryRow(ctx, "select cast(count(*) as integer) from "+table+" where id=2").Scan(&nextRows))
 	assert.Zero(t, previousRows)
 	assert.Equal(t, 1, nextRows)
+}
+
+type cleanupTraceFunc func([]byte)
+
+func (f cleanupTraceFunc) Write(p []byte) (int, error) {
+	f(p)
+	return len(p), nil
+}
+
+// Forward three bytes of the selected packet to Firebird. Its remaining bytes
+// block on a net.Pipe that observes the same socket deadline as the real connection.
+type partialStatementWrite struct {
+	net.Conn
+	pipe      net.Conn
+	onPartial func()
+	holdNext  bool
+}
+
+func (c *partialStatementWrite) SetDeadline(d time.Time) error {
+	if err := c.pipe.SetWriteDeadline(d); err != nil {
+		return err
+	}
+	return c.Conn.SetDeadline(d)
+}
+
+func (c *partialStatementWrite) Write(p []byte) (int, error) {
+	if !c.holdNext {
+		return c.Conn.Write(p)
+	}
+	c.holdNext = false
+	n, err := c.Conn.Write(p[:3])
+	if err != nil {
+		return n, err
+	}
+	c.onPartial()
+	blocked, err := c.pipe.Write(p[n:])
+	return n + blocked, err
+}
+
+func TestExecCanceledWhileFreeingTemporaryStatement(t *testing.T) {
+	dsn := os.Getenv("FBX_TEST_DATABASE")
+	if dsn == "" {
+		t.Skip("FBX_TEST_DATABASE is not configured")
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 30*time.Second)
+	defer stop()
+	config := mustParseConfig(t, dsn)
+	config.Autocommit = true
+	config.DefaultQueryExecMode = QueryExecModeExec
+	observer := mustConnect(t, config)
+	defer func() { _ = observer.Close(ctx) }()
+	table := fmt.Sprintf("FBX_DROP_%x", time.Now().UnixNano())
+	_, err := observer.Exec(ctx, "create table "+table+" (id integer primary key)")
+	require.NoError(t, err)
+	defer func() {
+		_, err := observer.Exec(ctx, "drop table "+table)
+		assert.NoError(t, err)
+	}()
+	insert := "insert into " + table + " (id) values (?)"
+
+	for _, tc := range []struct {
+		name       string
+		id         byte
+		explicit   bool
+		execParams bool
+	}{
+		{name: "Conn.Exec", id: 1},
+		{name: "Tx.Exec", id: 3, explicit: true},
+		{name: "FbConn.ExecParams", id: 4, execParams: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Copy()
+			cfg.WireCompression = false
+			pipe, peer := net.Pipe()
+			defer func() { _ = pipe.Close() }()
+			defer func() { _ = peer.Close() }()
+			wire := &partialStatementWrite{pipe: pipe}
+			dial := cfg.DialFunc
+			cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				raw, err := dial(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				wire.Conn = raw
+				return wire, nil
+			}
+			conn := mustConnect(t, cfg)
+			defer func() { _ = conn.Close(ctx) }()
+			exec := conn.Exec
+			if tc.explicit {
+				tx, err := conn.Begin(ctx)
+				require.NoError(t, err)
+				defer func() { _ = tx.Rollback(ctx) }()
+				_, err = tx.Exec(ctx, insert, 2)
+				require.NoError(t, err)
+				exec = tx.Exec
+			}
+			var commits int
+			conn.FbConn().Client().Trace(cleanupTraceFunc(func(p []byte) {
+				switch string(p) {
+				case "C\tFreeStatement\n":
+					wire.holdNext = true
+				case "C\tCommit\n":
+					commits++
+				}
+			}), fbproto.TracerOptions{SuppressTimestamps: true})
+
+			var reqCtx context.Context
+			var cancel context.CancelFunc
+			wantErr := context.Canceled
+			if tc.explicit {
+				wantErr = context.DeadlineExceeded
+				reqCtx, cancel = context.WithTimeout(ctx, 2*time.Second)
+			} else {
+				reqCtx, cancel = context.WithCancel(ctx)
+			}
+			defer cancel()
+			var release *time.Timer
+			wire.onPartial = func() {
+				require.NoError(t, reqCtx.Err(), "FreeStatement must start while the request is live")
+				if !tc.explicit {
+					cancel()
+				}
+				// Bound a broken implementation that keeps waiting for the peer.
+				release = time.AfterFunc(4*time.Second, func() { _ = peer.Close() })
+			}
+			var err error
+			if tc.execParams {
+				// INTEGER parameters are already encoded at the FbConn API.
+				_, err = conn.FbConn().ExecParams(reqCtx, insert, [][]byte{{0, 0, 0, tc.id}}).Close()
+			} else {
+				_, err = exec(reqCtx, insert, int(tc.id))
+			}
+			require.NotNil(t, release, "FreeStatement must reach the socket")
+			require.True(t, release.Stop(), "Exec kept waiting for the remainder of FreeStatement")
+			require.ErrorIs(t, err, wantErr)
+			require.False(t, fbconn.SafeToRetry(err))
+			require.True(t, conn.IsClosed())
+			if tc.explicit {
+				_, err = observer.Exec(ctx, insert, 2)
+				require.NoError(t, err)
+			}
+			if tc.explicit || tc.execParams {
+				// An owned ResultReader frees its statement before autocommit.
+				require.Zero(t, commits)
+				_, err = observer.Exec(ctx, insert, int(tc.id))
+				require.NoError(t, err)
+			} else {
+				require.Equal(t, 1, commits)
+				var count int
+				require.NoError(t, observer.QueryRow(ctx, "select cast(count(*) as int) from "+table+" where id=1").Scan(&count))
+				require.Equal(t, 1, count)
+			}
+		})
+	}
 }

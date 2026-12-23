@@ -1,10 +1,13 @@
 package fbxpool_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"net"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -12,6 +15,7 @@ import (
 
 	"github.com/firebirdsql/fbx"
 	"github.com/firebirdsql/fbx/fbconn"
+	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/firebirdsql/fbx/fbxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1316,4 +1320,149 @@ func TestPoolAcquirePingTimeout(t *testing.T) {
 	assert.Nil(t, ctx.Err())
 	assert.NotEqualValues(t, firstConn, newConn,
 		"Expected a new connection due to ping timeout, but got the same connection")
+}
+
+type replyWriter func([]byte) (int, error)
+
+func (w replyWriter) Write(p []byte) (int, error) { return w(p) }
+
+type failDeadlineResetConn struct {
+	net.Conn
+	deadlineSet chan struct{}
+}
+
+func (c *failDeadlineResetConn) SetDeadline(d time.Time) error {
+	if c.deadlineSet != nil {
+		if d.IsZero() {
+			c.deadlineSet = nil
+			return errors.New("reset deadline failed")
+		}
+		defer close(c.deadlineSet)
+	}
+	return c.Conn.SetDeadline(d)
+}
+
+func TestPoolReplacesConnAfterCommitDeadlineResetFailure(t *testing.T) {
+	dsn := os.Getenv("FBX_TEST_DATABASE")
+	if dsn == "" {
+		t.Skip("FBX_TEST_DATABASE is not configured")
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
+	defer stop()
+	cfg, err := fbxpool.ParseConfig(dsn)
+	require.NoError(t, err)
+	cfg.MaxConns = 1
+	dial := cfg.ConnConfig.DialFunc
+	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &failDeadlineResetConn{Conn: conn}, nil
+	}
+	pool, err := fbxpool.NewWithConfig(ctx, cfg)
+	require.NoError(t, err)
+	defer pool.Close()
+
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	old := tx.Conn().FbConn()
+	deadlineSet := make(chan struct{})
+	old.Conn().(*failDeadlineResetConn).deadlineSet = deadlineSet
+
+	commitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	old.Client().Trace(replyWriter(func(p []byte) (int, error) {
+		if bytes.HasPrefix(p, []byte("S\tResponse failure=false")) {
+			cancel()
+			select {
+			case <-deadlineSet:
+			case <-ctx.Done():
+				t.Error("watcher did not set a deadline")
+			}
+		}
+		return len(p), nil
+	}), fbproto.TracerOptions{SuppressTimestamps: true})
+	require.NoError(t, tx.Commit(commitCtx))
+	require.True(t, old.IsClosed())
+
+	next, err := pool.Acquire(ctx)
+	require.NoError(t, err)
+	defer next.Release()
+	require.NotSame(t, old, next.Conn().FbConn())
+	require.NoError(t, next.Ping(ctx))
+}
+
+func TestPoolReplacesCanceledTxBeforeOldReply(t *testing.T) {
+	dsn := os.Getenv("FBX_TEST_DATABASE")
+	if dsn == "" {
+		t.Skip("FBX_TEST_DATABASE is not configured")
+	}
+	ctx, stop := context.WithTimeout(context.Background(), 20*time.Second)
+	defer stop()
+	execCtx, cancelExec := context.WithCancel(ctx)
+	defer cancelExec()
+	cfg, err := fbxpool.ParseConfig(dsn)
+	require.NoError(t, err)
+	cfg.MaxConns = 1
+	cfg.MinConns = 0
+	cfg.MinIdleConns = 0
+
+	var firstDial, holdReply atomic.Bool
+	deliverReply := make(chan struct{})
+	dial := cfg.ConnConfig.DialFunc
+	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		server, err := dial(ctx, network, addr)
+		if err != nil || !firstDial.CompareAndSwap(false, true) {
+			return server, err
+		}
+		client, proxy := net.Pipe()
+		go func() {
+			defer func() { _ = server.Close() }()
+			_, _ = io.Copy(server, proxy)
+		}()
+		go func() {
+			defer func() { _ = proxy.Close() }()
+			_, _ = io.Copy(replyWriter(func(p []byte) (int, error) {
+				if holdReply.CompareAndSwap(true, false) {
+					cancelExec()
+					<-deliverReply
+				}
+				return proxy.Write(p)
+			}), server)
+		}()
+		return client, nil
+	}
+
+	pool, err := fbxpool.NewWithConfig(ctx, cfg)
+	require.NoError(t, err)
+	defer pool.Close()
+	defer close(deliverReply)
+	first, err := pool.Acquire(ctx)
+	require.NoError(t, err)
+	defer first.Release()
+	old := first.Conn().FbConn()
+	tx, err := first.Begin(ctx)
+	require.NoError(t, err)
+	_, err = tx.Prepare(ctx, "noop", "execute block as declare v integer; begin v = 1; end")
+	require.NoError(t, err)
+	var trace bytes.Buffer
+	old.Client().Trace(&trace, fbproto.TracerOptions{SuppressTimestamps: true})
+	holdReply.Store(true)
+	_, err = tx.Exec(execCtx, "noop")
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, old.IsClosed())
+	first.Release()
+
+	next, err := pool.Acquire(ctx)
+	require.NoError(t, err)
+	defer next.Release()
+	require.NotEqual(t, old.AttachmentID(), next.Conn().FbConn().AttachmentID())
+	select {
+	case <-old.CleanupDone():
+	case <-ctx.Done():
+		t.Fatal("canceled connection did not finish closing")
+	}
+	require.NotContains(t, trace.String(), "\tCancel ", "the default watcher does not request server cancellation")
+	require.NotContains(t, trace.String(), "\tDisconnect", "a protocol disconnect would wait behind the held reply")
 }

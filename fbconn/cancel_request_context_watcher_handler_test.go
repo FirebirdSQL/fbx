@@ -2,6 +2,7 @@ package fbconn
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -367,6 +368,75 @@ func TestCancelRequestContextWatcherHandlerHandleBeforeRequestResetsPendingCance
 	require.NoError(t, err)
 	require.Equal(t, []int{fbproto.Fb_cancel_disable, fbproto.Fb_cancel_enable}, calls)
 	require.False(t, h.pendingCancelReset.Load())
+}
+
+func TestExecTxDefersPendingCancelResetUntilLiveRequest(t *testing.T) {
+	transport := &prepareCleanupTestConn{}
+	conn := newDetachTestConn(transport)
+	var replies bytes.Buffer
+	conn.client = fbproto.NewClient(&replies, conn.writer, nil)
+	t.Cleanup(func() {
+		conn.asyncClose()
+		waitCleanupDone(t, conn)
+	})
+	h := &CancelRequestContextWatcherHandler{Conn: conn}
+	h.pendingCancelReset.Store(true)
+	conn.contextHandler = h
+	tx := &FBTransaction{Connection: conn, Handle: 1}
+	st := &Statement{conn: conn, Description: &StatementDescription{
+		StatementHandle: 2,
+		StatementInfo:   &StatementInfo{StatementType: StatementUpdate},
+	}}
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+	for _, ctx := range []context.Context{canceled, expired} {
+		_, err := st.ExecTx(ctx, tx, nil).Close()
+		require.ErrorIs(t, err, ctx.Err())
+		require.True(t, SafeToRetry(err))
+		require.Zero(t, transport.written.Len(), "neither reset nor Execute should be sent")
+		require.True(t, h.pendingCancelReset.Load())
+	}
+
+	w := fbproto.NewXDRWriter(&replies)
+	require.NoError(t, writeProbeResponse(w, 0))
+	require.NoError(t, writeProbeResponseData(w, 0, []byte{fbproto.Isc_info_end}))
+	rr := st.ExecTx(context.Background(), tx, nil)
+	var want bytes.Buffer
+	out := fbproto.NewXDRWriter(&want)
+	for _, msg := range []fbproto.ClientMessage{
+		&fbproto.OpCancel{Kind: fbproto.Fb_cancel_disable},
+		&fbproto.OpCancel{Kind: fbproto.Fb_cancel_enable},
+		&fbproto.OpExecute{Kind: fbproto.Op_execute, StatementHandle: 2, TransactionHandle: 1},
+	} {
+		require.NoError(t, msg.Write(out))
+	}
+	require.Equal(t, want.Bytes(), transport.written.Bytes())
+	require.False(t, h.pendingCancelReset.Load())
+	_, err := rr.Close()
+	require.NoError(t, err)
+}
+
+type rejectingRequestStartHandler struct {
+	*CancelRequestContextWatcherHandler
+	err error
+}
+
+func (h *rejectingRequestStartHandler) HandleBeforeRequest() error { return h.err }
+
+func TestPingWithCanceledContextPreservesRequestStartHandlerError(t *testing.T) {
+	h, conn := newWatcherHandlerForWindowTests()
+	h.pendingCancelReset.Store(true)
+	rejected := errors.New("request rejected")
+	conn.contextHandler = &rejectingRequestStartHandler{h, rejected}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	require.ErrorIs(t, conn.Ping(ctx), rejected)
+	require.True(t, conn.IsClosed())
+	waitCleanupDone(t, conn)
 }
 
 type blockFirstWriteConn struct {

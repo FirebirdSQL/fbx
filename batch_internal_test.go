@@ -131,8 +131,7 @@ func TestExecBatchRowsCanceledAfterPrepare(t *testing.T) {
 			conn.prepareTracer = cancelAfterBatchPrepare{cancel: cancel}
 			_, err = conn.Exec(canceledCtx, "insert into exec_batch_cancel_test values (?)", BatchRows{{1}})
 			require.ErrorIs(t, err, context.Canceled)
-			require.False(t, conn.IsClosed())
-			require.False(t, conn.fbConn.ActiveTx())
+			require.True(t, conn.IsClosed(), "the implicit transaction opened by Prepare cannot be reused")
 		})
 	}
 }
