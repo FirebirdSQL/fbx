@@ -255,12 +255,22 @@ func TestWireCompression(t *testing.T) {
 			require.NoError(t, err)
 			config.WireCompression = true
 			config.WireCrypt = wireCrypt
+			config.ValidateConnect = func(ctx context.Context, conn *fbconn.FbConn) error {
+				return conn.SyncConn(ctx)
+			}
 
 			conn, err := fbconn.ConnectConfig(ctx, config)
 			require.NoError(t, err)
 			defer closeConn(t, conn)
 			require.True(t, conn.WireCompressionEnabled())
-			ensureConnValid(t, conn)
+			const rows = 1000
+			result := conn.Exec(ctx, generateSeriesQuery(1, rows, "n")).Read()
+			require.NoError(t, result.Err)
+			require.Len(t, result.Rows, rows)
+			for i, row := range result.Rows {
+				require.Equal(t, fbio.AppendInt32BE(nil, int32(i+1)), row[0])
+			}
+			require.NoError(t, conn.SyncConn(ctx))
 		})
 	}
 }
