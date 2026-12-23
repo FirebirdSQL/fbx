@@ -1095,6 +1095,10 @@ func (c *Conn) deallocateInvalidatedCachedStatements(ctx context.Context) error 
 		if err := c.deallocatePreparedStatement(ctx, st); err != nil {
 			return err
 		}
+		// Unwatch may close the connection after the drop. The new SQL has not been sent.
+		if c.IsClosed() {
+			return operationerror.WithRetry(operationerror.WithContext(fbconn.ErrConnClosed, ctx.Err()), true)
+		}
 	}
 
 	c.statementCache.RemoveInvalidated()

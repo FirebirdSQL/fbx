@@ -1712,7 +1712,7 @@ func (fbConn *FbConn) PrepareTxForConnection(ctx context.Context, tx *FBTransact
 	return fbConn.prepareTx(ctx, tx, sql, statementScopeConnection)
 }
 
-func (fbConn *FbConn) prepareTx(ctx context.Context, tx *FBTransaction, sql string, scope statementScope) (*Statement, error) {
+func (fbConn *FbConn) prepareTx(ctx context.Context, tx *FBTransaction, sql string, scope statementScope) (st *Statement, err error) {
 	if err := fbConn.lock(); err != nil {
 		return nil, err
 	}
@@ -1729,7 +1729,12 @@ func (fbConn *FbConn) prepareTx(ctx context.Context, tx *FBTransaction, sql stri
 		default:
 		}
 		fbConn.contextWatcher.Watch(ctx)
-		defer fbConn.contextWatcher.Unwatch()
+		defer func() {
+			fbConn.contextWatcher.Unwatch()
+			if err == nil && fbConn.IsClosed() {
+				st, err = nil, fbConn.closedOperationError(ctx)
+			}
+		}()
 	}
 
 	return fbConn.internalPrepareTx(ctx, tx, sql, scope)
@@ -2852,6 +2857,9 @@ const cleanupGracePeriod = 5 * time.Second
 
 // commitInternalTx resolves the implicit transaction before it can be reused.
 func (fbConn *FbConn) commitInternalTx(ctx context.Context, tx *FBTransaction) error {
+	if fbConn.IsClosed() {
+		return fbConn.closedOperationError(ctx)
+	}
 	err := tx.Commit(ctx)
 	if err == nil {
 		return nil
@@ -2903,7 +2911,9 @@ func (rr *ResultReader) releaseOwnedStatement() {
 	if rr.ownsStatement == nil {
 		return
 	}
-	if err := rr.ownsStatement.Deallocate(rr.ctx); err != nil {
+	if rr.err == nil && rr.fbConn.IsClosed() {
+		rr.err = rr.fbConn.closedOperationError(rr.ctx)
+	} else if err := rr.ownsStatement.Deallocate(rr.ctx); err != nil {
 		// ExecParams does not give the caller a statement to release later.
 		rr.fbConn.asyncClose()
 		rr.err = operationerror.Join(rr.err, err)
@@ -3317,6 +3327,10 @@ func (fbConn *FbConn) ensureInternalTransaction(ctx context.Context, tpb []byte,
 	}
 	fbConn.internalTransaction = tx
 	fbConn.explicitTransaction = false
+	if !locked && fbConn.IsClosed() {
+		// Only the internal transaction started. The caller's SQL was never sent.
+		return nil, false, operationerror.WithRetry(fbConn.closedOperationError(ctx), true)
+	}
 	return tx, true, nil
 }
 
@@ -3334,7 +3348,11 @@ func (fbConn *FbConn) StartTransaction(ctx context.Context) (*FBTransaction, err
 // StartTransactionTPB starts a transaction not bound to the connection. The TPB
 // is passed to the server as-is, including nil or empty TPBs.
 func (fbConn *FbConn) StartTransactionTPB(ctx context.Context, tpb []byte) (*FBTransaction, error) {
-	return fbConn.startTransactionTPB(ctx, tpb, false)
+	tx, err := fbConn.startTransactionTPB(ctx, tpb, false)
+	if err == nil && fbConn.IsClosed() {
+		return nil, fbConn.closedOperationError(ctx)
+	}
+	return tx, err
 }
 
 func (fbConn *FbConn) startTransactionTPB(ctx context.Context, tpb []byte, locked bool) (*FBTransaction, error) {
@@ -3419,6 +3437,16 @@ func (fbConn *FbConn) markAttached() bool {
 	}
 	fbConn.status = connStatusIdle
 	return true
+}
+
+// A successful reply can leave work pending on a connection closed by Unwatch.
+// Only attribute the closure to ctx when the watcher reported a deadline failure.
+func (fbConn *FbConn) closedOperationError(ctx context.Context) error {
+	cause := fbConn.closedError()
+	if cause == ErrConnClosed {
+		return cause
+	}
+	return operationerror.WithContext(operationerror.Join(ErrConnClosed, cause), ctx.Err())
 }
 
 // Called after Unwatch when the caller needs a usable connection.

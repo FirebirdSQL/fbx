@@ -15,6 +15,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/firebirdsql/fbx/fbconn/ctxwatch"
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -517,32 +518,56 @@ func TestBatchSendCanceledWhileReadingSync(t *testing.T) {
 }
 
 func TestPrepareBatchStatementRollbackCanceled(t *testing.T) {
-	var replies, infoReply bytes.Buffer
+	var replies, infoReply, rollbackReply bytes.Buffer
 	w := fbproto.NewXDRWriter(&replies)
 	require.NoError(t, writeProbeResponse(w, 42)) // BeginTx
 	require.NoError(t, writeProbeResponse(w, 1))  // AllocateStatement
 	require.NoError(t, writeProbeResponse(w, 0))  // Prepare
 	info := tagLengthValue(fbproto.Isc_info_sql_stmt_type, fbproto.Isc_info_sql_stmt_update)
 	require.NoError(t, writeProbeResponseData(fbproto.NewXDRWriter(&infoReply), 0, append(info, fbproto.Isc_info_end)))
+	require.NoError(t, writeProbeResponse(fbproto.NewXDRWriter(&rollbackReply), 0))
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	last := &batchCancelReader{Reader: &infoReply}
-	b, _ := newBatchProtocolTest(t, io.MultiReader(&replies, last))
-	conn := b.st.conn
-	conn.config.Autocommit = true
-	conn.activeTransactions = make(map[*FBTransaction]struct{})
-	conn.activeStatements = make(map[*Statement]struct{})
-	var err error
-	conn.Encoding, err = fbproto.NewEncoding("UTF8")
-	require.NoError(t, err)
-	// Arm the hook during InfoSQL so only the subsequent rollback is canceled.
-	last.cancel = func() { conn.contextHandler = &cancelBeforeRollback{cancel: cancel} }
-	st, err := conn.PrepareBatchStatement(ctx, "update t set v = ?")
-	require.Nil(t, st)
-	require.ErrorIs(t, err, context.Canceled)
-	require.False(t, SafeToRetry(err), "the statement was already prepared")
-	require.True(t, conn.IsClosed())
+	for _, step := range []string{"before rollback", "info reply", "rollback reply"} {
+		t.Run(step, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			info := &batchCancelReader{Reader: bytes.NewReader(infoReply.Bytes())}
+			rollback := &batchCancelReader{Reader: bytes.NewReader(rollbackReply.Bytes())}
+			b, transport := newBatchProtocolTest(t, io.MultiReader(bytes.NewReader(replies.Bytes()), info, rollback))
+			conn := b.st.conn
+			conn.config.Autocommit = true
+			conn.activeTransactions = make(map[*FBTransaction]struct{})
+			conn.activeStatements = make(map[*Statement]struct{})
+			conn.Encoding = conn.client.Encoding
+			if step == "before rollback" {
+				info.cancel = func() { conn.contextHandler = &cancelBeforeRollback{cancel: cancel} }
+			} else {
+				wire := &cancelDeadlineErrorConn{deadlineSet: make(chan struct{}), resetErr: net.ErrClosed}
+				conn.config.BuildContextWatcherHandler = func(*FbConn) ctxwatch.Handler {
+					return &DeadlineContextWatcherHandler{Conn: wire}
+				}
+				conn.initContextWatcher()
+				last := info
+				if step == "rollback reply" {
+					info.cancel = transport.written.Reset
+					last = rollback
+				}
+				last.cancel = func() { cancel(); <-wire.deadlineSet }
+			}
+			st, err := conn.PrepareBatchStatement(ctx, "update t set v = ?")
+			require.Nil(t, st)
+			require.ErrorIs(t, err, context.Canceled)
+			require.False(t, SafeToRetry(err), "the statement was already prepared")
+			require.True(t, conn.IsClosed())
+			if step != "before rollback" {
+				require.ErrorIs(t, err, ErrConnClosed)
+				require.ErrorIs(t, err, net.ErrClosed)
+			}
+			if step == "rollback reply" {
+				requireBatchRequests(t, transport, fbproto.Op_rollback, 42)
+			}
+		})
+	}
 }
 
 func writeBatchRowError(t *testing.T, w *fbproto.XDRWriter) {

@@ -167,6 +167,10 @@ func (fbConn *FbConn) PrepareBatchStatement(ctx context.Context, sql string) (*S
 	if err != nil {
 		return nil, err
 	}
+	// Even a confirmed metadata rollback can leave the statement unusable.
+	if fbConn.IsClosed() {
+		return nil, fbConn.closedOperationError(ctx)
+	}
 	return st, nil
 }
 
@@ -203,7 +207,7 @@ func (b *Batch) checkCreate() error {
 }
 
 func (b *Batch) createOnWire(ctx context.Context, parameterBuffer []byte) error {
-	return b.withConn(ctx, func() error {
+	err := b.withConn(ctx, func() error {
 		batchBLR, err := b.st.Description.StatementInfo.GetParametersBlr(nil)
 		if err != nil {
 			return err
@@ -228,6 +232,10 @@ func (b *Batch) createOnWire(ctx context.Context, parameterBuffer []byte) error 
 		}
 		return err
 	})
+	if err == nil && b.st.conn.IsClosed() {
+		return b.st.conn.closedOperationError(ctx)
+	}
+	return err
 }
 
 func (b *Batch) Create(ctx context.Context) error {
@@ -330,7 +338,7 @@ func (b *Batch) Send(ctx context.Context, rows [][]byte) error {
 		return err
 	}
 
-	return b.withConn(ctx, func() error {
+	err := b.withConn(ctx, func() error {
 		b.bufferState = batchBufferNeedsReset
 		if err := b.st.conn.withWriteLockAndFlush(func() error {
 			if err := b.st.conn.client.WriteMessage(&fbproto.OpBatchMsg{
@@ -349,6 +357,10 @@ func (b *Batch) Send(ctx context.Context, rows [][]byte) error {
 		}
 		return err
 	})
+	if err == nil && b.st.conn.IsClosed() {
+		return b.st.conn.closedOperationError(ctx)
+	}
+	return err
 }
 
 func (b *Batch) writeBatchSyncMessage() error {

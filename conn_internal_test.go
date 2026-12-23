@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"testing"
@@ -959,6 +960,12 @@ func TestExecTraceEndsWhenInvalidatedStatementDeallocateFails(t *testing.T) {
 	connConfig.DefaultQueryExecMode = QueryExecModeCacheStatement
 	connConfig.StatementCacheCapacity = 1
 	connConfig.Tracer = tracer
+	probe, peer := net.Pipe()
+	require.NoError(t, probe.Close())
+	require.NoError(t, peer.Close())
+	connConfig.BuildContextWatcherHandler = func(*fbconn.FbConn) ctxwatch.Handler {
+		return &fbconn.DeadlineContextWatcherHandler{Conn: probe}
+	}
 
 	conn := mustConnect(t, connConfig)
 	defer func() {
@@ -989,6 +996,23 @@ func TestExecTraceEndsWhenInvalidatedStatementDeallocateFails(t *testing.T) {
 	// Deallocation failed before RemoveInvalidated, so the new statement was not prepared.
 	require.Same(t, st, conn.statementCache.GetInvalidatedBySQL(cachedSQL))
 	require.Nil(t, conn.statementCache.Get(notCachedSQL))
+
+	// This time the drop succeeds, but Unwatch closes the connection.
+	request, stop := context.WithCancel(ctx)
+	defer stop()
+	client := conn.FbConn().Client()
+	client.Trace(cleanupTraceFunc(func(p []byte) {
+		if string(p) == "C\tFreeStatement\n" {
+			stop()
+		}
+	}), fbproto.TracerOptions{SuppressTimestamps: true})
+	defer client.Untrace()
+	_, err = conn.Exec(request, notCachedSQL)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, fbconn.ErrConnClosed)
+	require.True(t, fbconn.SafeToRetry(err), "the new SQL was never sent")
+	require.True(t, conn.IsClosed())
+	require.Equal(t, err, tracer.endData.Err)
 }
 
 func TestExecCancelAfterCommitBeforeStatementDeallocation(t *testing.T) {

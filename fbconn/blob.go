@@ -94,7 +94,7 @@ func (fbConn *FbConn) CreateBlob(ctx context.Context, tx *FBTransaction, bpb []b
 	return &remoteBlob{conn: fbConn, handle: handle}, id, nil
 }
 
-func (fbConn *FbConn) openOrCreateBlob(ctx context.Context, tx *FBTransaction, msg fbproto.ClientMessage, locked bool) (int, int64, error) {
+func (fbConn *FbConn) openOrCreateBlob(ctx context.Context, tx *FBTransaction, msg fbproto.ClientMessage, locked bool) (handle int, id int64, err error) {
 	if tx == nil || tx.Closed {
 		return 0, 0, ErrTransactionClosed
 	}
@@ -116,7 +116,12 @@ func (fbConn *FbConn) openOrCreateBlob(ctx context.Context, tx *FBTransaction, m
 			default:
 			}
 			fbConn.contextWatcher.Watch(ctx)
-			defer fbConn.contextWatcher.Unwatch()
+			defer func() {
+				fbConn.contextWatcher.Unwatch()
+				if err == nil && fbConn.IsClosed() {
+					handle, id, err = 0, 0, fbConn.closedOperationError(ctx)
+				}
+			}()
 		}
 	} else if ctx != context.Background() {
 		select {

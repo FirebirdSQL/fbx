@@ -209,6 +209,71 @@ func TestEventDeadlineResetFailure(t *testing.T) {
 	}
 }
 
+func TestDeadlineResetAfterSuccessfulReply(t *testing.T) {
+	for _, step := range []string{"Begin", "StartTransaction", "CreateBlob", "Batch.Create", "Batch.Send", "Execute", "Commit"} {
+		t.Run(step, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			resetErr := &fbconnError{msg: "reset failed", safeToRetry: true}
+			wire := &cancelDeadlineErrorConn{cancel: cancel, deadlineSet: make(chan struct{}), resetErr: resetErr}
+			cfg, err := ParseConfig("database=employee")
+			require.NoError(t, err)
+			cfg.Autocommit = true
+			enc, err := fbproto.NewEncoding("UTF8")
+			require.NoError(t, err)
+			conn, err := Construct(&HijackedConn{Conn: wire, Config: cfg, Client: fbproto.NewClient(wire, wire, enc)})
+			require.NoError(t, err)
+			defer conn.asyncClose()
+			conn.peekedMsg = &fbproto.OpResponse{Object: 42}
+			tx := &FBTransaction{Connection: conn, Handle: 42}
+			if step != "Begin" && step != "StartTransaction" {
+				conn.internalTransaction = tx
+			}
+
+			switch step {
+			case "Begin", "Execute":
+				err = conn.ExecImmediate(ctx, "update t set v = 1")
+				require.False(t, conn.ActiveExplicitTx())
+			case "StartTransaction":
+				tx, err = conn.StartTransaction(ctx)
+				require.Nil(t, tx)
+			case "CreateBlob":
+				var blob FBBlob
+				blob, _, err = conn.CreateBlob(ctx, tx, nil)
+				require.Nil(t, blob)
+			case "Batch.Create", "Batch.Send":
+				var syncReply bytes.Buffer
+				require.NoError(t, writeProbeResponse(fbproto.NewXDRWriter(&syncReply), 0))
+				conn.client.Rebind(&syncReply, conn.writer)
+				conn.protocolVersion = fbproto.PROTOCOL_VERSION17
+				info := &StatementInfo{
+					ParametersDescriptors: []fbproto.FieldDescriptor{{Type: fbproto.SQL_TYPE_LONG, Length: 4}},
+				}
+				st := &Statement{conn: conn, Description: &StatementDescription{StatementHandle: 42, StatementInfo: info}}
+				b := st.NewBatch(BatchConfig{})
+				if step == "Batch.Create" {
+					err = b.Create(ctx)
+				} else {
+					b.state = batchStateCreated
+					err = b.Send(ctx, [][]byte{{0, 0, 0, 1}})
+				}
+			case "Commit":
+				err = conn.commitInternalTx(ctx, tx)
+				require.NoError(t, err, "the server confirmed the commit")
+				require.True(t, tx.Closed)
+			}
+			require.True(t, conn.IsClosed())
+			if step != "Commit" {
+				require.ErrorIs(t, err, context.Canceled)
+				require.ErrorIs(t, err, ErrConnClosed)
+				require.ErrorIs(t, err, resetErr)
+				require.Equal(t, step == "Begin", SafeToRetry(err))
+			}
+			waitCleanupDone(t, conn)
+		})
+	}
+}
+
 func TestPingDeadlineErrors(t *testing.T) {
 	failure := &fbconnError{msg: "deadline failed", safeToRetry: true}
 	writeErr := errors.New("ping write failed")
