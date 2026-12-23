@@ -89,10 +89,12 @@ type Config struct {
 	// ValidateConnect is called during a connection attempt after a successful authentication and server version discovery,
 	// before the connection is returned.
 	// If this returns an error the connection is closed and the next fallback config is tried.
+	// Avoid side effects here since validation may run on multiple hosts.
+	// If validation fails and no host succeeds, [SafeToRetry] returns false.
 	ValidateConnect ValidateConnectFunc
 
 	// AfterConnect is called after ValidateConnect. It can be used to set up the connection (e.g. Set session variables
-	// or prepare statements). If this returns an error the connection attempt fails.
+	// or prepare statements). If this returns an error the connection attempt fails and [SafeToRetry] returns false.
 	AfterConnect AfterConnectFunc
 
 	// OnFbError is called when the server returns a Firebird error. Returning true keeps the connection open, and

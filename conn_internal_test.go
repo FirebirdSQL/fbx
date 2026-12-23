@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"testing"
@@ -694,6 +695,19 @@ func TestExecEncodeErrorInBlobReaderOnWarmCache(t *testing.T) {
 	require.False(t, conn.FbConn().ActiveTx())
 	require.NoError(t, conn.QueryRow(ctx, sql, []byte{1, 2}).Scan(&size))
 	require.EqualValues(t, 2, size)
+
+	client := conn.FbConn().Client()
+	client.Trace(cleanupTraceFunc(func(p []byte) {
+		if strings.HasPrefix(string(p), "C\tCancelBlob") {
+			require.NoError(t, conn.FbConn().Conn().SetWriteDeadline(time.Now()))
+		}
+	}), fbproto.TracerOptions{SuppressTimestamps: true})
+	defer client.Untrace()
+	_, err = conn.Exec(ctx, sql, iotest.ErrReader(readErr))
+	require.ErrorIs(t, err, readErr)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.True(t, fbconn.Timeout(err))
+	require.False(t, fbconn.SafeToRetry(err))
 }
 
 func TestExecEncodeErrorPreservesUserTransaction(t *testing.T) {
@@ -946,6 +960,12 @@ func TestExecTraceEndsWhenInvalidatedStatementDeallocateFails(t *testing.T) {
 	connConfig.DefaultQueryExecMode = QueryExecModeCacheStatement
 	connConfig.StatementCacheCapacity = 1
 	connConfig.Tracer = tracer
+	probe, peer := net.Pipe()
+	require.NoError(t, probe.Close())
+	require.NoError(t, peer.Close())
+	connConfig.BuildContextWatcherHandler = func(*fbconn.FbConn) ctxwatch.Handler {
+		return &fbconn.DeadlineContextWatcherHandler{Conn: probe}
+	}
 
 	conn := mustConnect(t, connConfig)
 	defer func() {
@@ -976,6 +996,23 @@ func TestExecTraceEndsWhenInvalidatedStatementDeallocateFails(t *testing.T) {
 	// Deallocation failed before RemoveInvalidated, so the new statement was not prepared.
 	require.Same(t, st, conn.statementCache.GetInvalidatedBySQL(cachedSQL))
 	require.Nil(t, conn.statementCache.Get(notCachedSQL))
+
+	// This time the drop succeeds, but Unwatch closes the connection.
+	request, stop := context.WithCancel(ctx)
+	defer stop()
+	client := conn.FbConn().Client()
+	client.Trace(cleanupTraceFunc(func(p []byte) {
+		if string(p) == "C\tFreeStatement\n" {
+			stop()
+		}
+	}), fbproto.TracerOptions{SuppressTimestamps: true})
+	defer client.Untrace()
+	_, err = conn.Exec(request, notCachedSQL)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, fbconn.ErrConnClosed)
+	require.True(t, fbconn.SafeToRetry(err), "the new SQL was never sent")
+	require.True(t, conn.IsClosed())
+	require.Equal(t, err, tracer.endData.Err)
 }
 
 func TestExecCancelAfterCommitBeforeStatementDeallocation(t *testing.T) {
@@ -988,7 +1025,7 @@ func TestExecCancelAfterCommitBeforeStatementDeallocation(t *testing.T) {
 	config.DefaultQueryExecMode = QueryExecModeExec
 	const sql = "execute block as declare v integer; begin v = 1; end"
 
-	for _, name := range []string{"temporary", "named"} {
+	for _, name := range []string{"temporary", "temporary/closed", "named"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, stop := context.WithTimeout(t.Context(), 15*time.Second)
 			defer stop()
@@ -1014,6 +1051,10 @@ func TestExecCancelAfterCommitBeforeStatementDeallocation(t *testing.T) {
 					commitSent = true
 				case commitSent && strings.HasPrefix(line, "S\tResponse failure=false"):
 					commitSent = false
+					if name == "temporary/closed" {
+						// Force SetDeadline to fail after Commit succeeded.
+						_ = conn.FbConn().Conn().Close()
+					}
 					cancel()
 				case line == "C\tFreeStatement\n":
 					frees++
@@ -1024,8 +1065,12 @@ func TestExecCancelAfterCommitBeforeStatementDeallocation(t *testing.T) {
 			_, err := conn.Exec(requestCtx, query)
 			require.ErrorIs(t, requestCtx.Err(), context.Canceled)
 			require.Zero(t, frees)
-			if name == "temporary" {
+			if name != "named" {
+				if name == "temporary/closed" {
+					require.ErrorIs(t, err, fbconn.ErrConnClosed)
+				}
 				require.ErrorIs(t, err, context.Canceled)
+				require.False(t, fbconn.Timeout(err))
 				require.False(t, fbconn.SafeToRetry(err))
 				require.True(t, conn.IsClosed())
 				return

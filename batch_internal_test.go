@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -140,6 +141,39 @@ func TestExecBatchRowsCanceledAfterPrepare(t *testing.T) {
 	}
 }
 
+func TestExecPreparedValuerCancelsRequest(t *testing.T) {
+	ctx := t.Context()
+	cfg := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
+	cfg.Autocommit = true
+	conn := mustConnect(t, cfg)
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	skipIfBatchUnsupported(ctx, t, conn)
+	table := createBatchInsertTestTable(t, conn)
+	_, err := conn.Prepare(ctx, "ins", "insert into "+table+" values (?)")
+	require.NoError(t, err)
+
+	for _, mode := range []string{"Exec", "BatchRows"} {
+		t.Run(mode, func(t *testing.T) {
+			request, cancel := context.WithCancel(ctx)
+			defer cancel()
+			sourceErr := errors.New("cannot encode parameter")
+			var arg any = failingValuer{err: sourceErr, cancel: cancel}
+			if mode == "BatchRows" {
+				arg = BatchRows{{arg}}
+			}
+			_, err := conn.Exec(request, "ins", arg)
+			require.ErrorIs(t, err, sourceErr)
+			require.ErrorIs(t, err, context.Canceled)
+			require.False(t, fbconn.Timeout(err))
+			require.False(t, fbconn.SafeToRetry(err))
+			require.False(t, conn.IsClosed())
+			require.True(t, conn.FbConn().ActiveBoundTx(), "Prepare owns the transaction")
+		})
+	}
+	require.NoError(t, conn.Rollback(ctx))
+	require.NoError(t, conn.Deallocate(ctx, "ins"))
+}
+
 type batchReleaseReader struct {
 	io.Reader
 	cancelOnReply context.CancelFunc
@@ -203,6 +237,91 @@ func TestExecBatchRowsCanceledWhileReleasingCommittedBatch(t *testing.T) {
 	require.Equal(t, 2, changed)
 }
 
+func TestBatchCleanupAfterWatcherFailure(t *testing.T) {
+	cfg := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
+	cfg.DefaultQueryExecMode = QueryExecModeExec
+	observer := mustConnect(t, cfg)
+	t.Cleanup(func() { _ = observer.Close(context.Background()) })
+	skipIfBatchUnsupported(t.Context(), t, observer)
+	table := createBatchInsertTestTable(t, observer)
+
+	for id, tc := range []struct {
+		call  string
+		mode  QueryExecMode
+		after string
+	}{
+		{"BatchRows", QueryExecModeCacheStatement, "Commit"},
+		{"BatchRows", QueryExecModeExec, "BatchRelease"},
+		{"BatchRows", QueryExecModeCacheStatement, "BatchRelease"},
+		{"BatchInsert", QueryExecModeExec, "Commit"},
+		{"BatchInsert", QueryExecModeExec, "BatchRelease"},
+		{"PreparedBatch.Close", QueryExecModeExec, "BatchRelease"},
+	} {
+		t.Run(tc.call+"/"+tc.after+"/"+tc.mode.String(), func(t *testing.T) {
+			cfg.DefaultQueryExecMode = tc.mode
+			conn := mustConnect(t, cfg)
+			defer func() { _ = conn.Close(t.Context()) }()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			client := conn.FbConn().Client()
+			var pending int
+			client.Trace(cleanupTraceFunc(func(p []byte) {
+				if bytes.HasPrefix(p, []byte("C\t")) && bytes.Contains(p, []byte(tc.after)) {
+					pending = 1
+					if tc.after == "BatchRelease" {
+						pending++
+					}
+				}
+				if pending > 0 && bytes.HasPrefix(p, []byte("S\tResponse failure=false")) {
+					pending--
+					if pending == 0 {
+						_ = conn.FbConn().Conn().Close()
+						cancel()
+					}
+				}
+			}), fbproto.TracerOptions{SuppressTimestamps: true})
+			defer client.Untrace()
+
+			var affected int64
+			var err error
+			insert := "insert into " + table + " values (?)"
+			switch tc.call {
+			case "BatchRows":
+				var status fbconn.QueryStatus
+				status, err = conn.Exec(ctx, insert, BatchRows{{id}})
+				affected = status.RowsAffected()
+			case "BatchInsert":
+				affected, err = conn.BatchInsert(ctx, Identifier{table}, []string{"ID"}, BatchInsertRows([][]any{{id}}))
+			case "PreparedBatch.Close":
+				b, prepareErr := conn.PrepareBatch(ctx, insert)
+				require.NoError(t, prepareErr)
+				require.NoError(t, b.Add(id))
+				result, execErr := b.Exec(ctx)
+				require.NoError(t, execErr)
+				affected = result.Affected
+				err = b.Close(ctx)
+				require.NoError(t, b.Close(t.Context()))
+			}
+			require.ErrorIs(t, ctx.Err(), context.Canceled)
+			require.True(t, conn.IsClosed())
+			require.EqualValues(t, 1, affected)
+			if tc.after == "BatchRelease" && tc.mode == QueryExecModeCacheStatement {
+				// No cleanup remains for a cached statement.
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, fbconn.ErrConnClosed)
+				require.ErrorIs(t, err, context.Canceled)
+				require.False(t, fbconn.Timeout(err))
+				// A direct Close only reports the unsent statement release.
+				require.Equal(t, tc.call == "PreparedBatch.Close", fbconn.SafeToRetry(err))
+			}
+			var stored int
+			require.NoError(t, observer.QueryRow(t.Context(), "select count(*) from "+table+" where id=?", id).Scan(&stored))
+			require.Equal(t, 1, stored)
+		})
+	}
+}
+
 func TestBatchInsertRejectsBeforePrepare(t *testing.T) {
 	conn := &Conn{config: &ConnConfig{BatchInsertPendingSize: -1}}
 	source := BatchInsertFunc(func() ([]any, error) {
@@ -227,6 +346,16 @@ func createBatchInsertTestTable(t *testing.T, observer *Conn) string {
 	return table
 }
 
+type batchValuesCounter struct {
+	BatchInsertRowsSource
+	calls int
+}
+
+func (s *batchValuesCounter) Values() ([]any, error) {
+	s.calls++
+	return s.BatchInsertRowsSource.Values()
+}
+
 func TestBatchInsertSourceErrors(t *testing.T) {
 	testCtx := t.Context()
 	config := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
@@ -237,7 +366,7 @@ func TestBatchInsertSourceErrors(t *testing.T) {
 	skipIfBatchUnsupported(testCtx, t, observer)
 	table := createBatchInsertTestTable(t, observer)
 
-	for _, stage := range []string{"before Next", "Next", "Values", "end of source", "first Next error"} {
+	for _, stage := range []string{"before Next", "Next", "Values", "end of source", "first Next error", "source canceled"} {
 		t.Run(stage, func(t *testing.T) {
 			conn := mustConnect(t, config)
 			defer func() { require.NoError(t, conn.Close(testCtx)) }()
@@ -253,7 +382,13 @@ func TestBatchInsertSourceErrors(t *testing.T) {
 				}
 				if calls == 4 {
 					cancel()
-					if stage == "end of source" {
+					switch stage {
+					case "Values":
+						// Encoding this row would expose sourceErr after cancellation.
+						return []any{failingValuer{err: sourceErr}}, nil
+					case "source canceled":
+						return nil, errors.Join(sourceErr, ctx.Err())
+					case "end of source":
 						return nil, sourceErr
 					}
 				}
@@ -266,7 +401,8 @@ func TestBatchInsertSourceErrors(t *testing.T) {
 			if stage == "before Next" {
 				conn.prepareTracer = cancelAfterBatchPrepare{cancel: cancel}
 			}
-			count, err := conn.BatchInsert(ctx, Identifier{table}, []string{"ID"}, source)
+			counted := &batchValuesCounter{BatchInsertRowsSource: source}
+			count, err := conn.BatchInsert(ctx, Identifier{table}, []string{"ID"}, counted)
 			if stage == "first Next error" {
 				require.ErrorIs(t, err, sourceErr)
 				require.Equal(t, 1, calls)
@@ -275,6 +411,8 @@ func TestBatchInsertSourceErrors(t *testing.T) {
 				require.Zero(t, countStatementHandlesForSQL(t, conn, `insert into "`+table+`" ("ID") values (?)`))
 			} else {
 				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, 1, strings.Count(err.Error(), context.Canceled.Error()))
+				require.False(t, fbconn.Timeout(err))
 				require.True(t, conn.IsClosed(), "the canceled request cannot release the owned statement")
 				if stage == "before Next" {
 					require.Zero(t, calls)
@@ -282,7 +420,12 @@ func TestBatchInsertSourceErrors(t *testing.T) {
 					require.Equal(t, 4, calls)
 				}
 			}
-			if stage == "end of source" {
+			switch stage {
+			case "Next":
+				require.Equal(t, calls-1, counted.calls, "Values must not run after Next cancels the request")
+			case "Values":
+				require.NotErrorIs(t, err, sourceErr, "Add must not encode a row after Values cancels the request")
+			case "end of source", "source canceled":
 				require.ErrorIs(t, err, sourceErr)
 			}
 			require.Zero(t, count)

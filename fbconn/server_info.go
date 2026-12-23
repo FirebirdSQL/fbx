@@ -149,14 +149,12 @@ func (fbConn *FbConn) getServerInfo(ctx context.Context, msgBuilder func() fbpro
 		if err = fbConn.withWriteLockAndFlush(func() error {
 			return fbConn.client.WriteMessage(msgBuilder())
 		}); err != nil {
-			fbConn.asyncClose()
-			return err
+			return fbConn.asyncCloseAfterWrite(ctx, err)
 		}
 
 		msg, err := fbConn.receiveMessage()
 		if err != nil {
-			fbConn.asyncCloseAfterRead(ctx, err)
-			return err
+			return fbConn.asyncCloseAfterRead(ctx, err)
 		}
 		var respData []byte
 		switch m := msg.(type) {

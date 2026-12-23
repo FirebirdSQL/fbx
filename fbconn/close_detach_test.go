@@ -255,7 +255,7 @@ func TestAsyncCloseAfterReadDisconnectsAndDrains(t *testing.T) {
 				serverDone <- err
 			}()
 
-			conn.asyncCloseAfterRead(context.Background(), err)
+			require.ErrorIs(t, conn.asyncCloseAfterRead(context.Background(), err), err)
 			require.True(t, conn.IsClosed())
 			require.NoError(t, <-serverDone)
 			waitCleanupDone(t, conn)
@@ -295,7 +295,7 @@ func TestAsyncCloseAfterReadTCPDoesNotResetPeer(t *testing.T) {
 			_, err = peer.Write(bytes.Repeat([]byte("remaining response"), 4096))
 			require.NoError(t, err)
 			require.NoError(t, peer.Flush())
-			conn.asyncCloseAfterRead(context.Background(), readErr)
+			require.ErrorIs(t, conn.asyncCloseAfterRead(context.Background(), readErr), readErr)
 			require.True(t, conn.IsClosed())
 
 			opcode, err := fbproto.NewXDRReader(peer).ReadInt32()
@@ -337,7 +337,7 @@ func TestAsyncCloseAfterReadDoesNotFlushFailedWrite(t *testing.T) {
 		return os.ErrDeadlineExceeded
 	})
 	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
-	conn.asyncCloseAfterRead(context.Background(), os.ErrDeadlineExceeded)
+	require.ErrorIs(t, conn.asyncCloseAfterRead(context.Background(), os.ErrDeadlineExceeded), os.ErrDeadlineExceeded)
 	require.NoError(t, serverConn.SetReadDeadline(time.Now().Add(time.Second)))
 	_, err = serverConn.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF)

@@ -8,6 +8,8 @@ import (
 	"net"
 	"os"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/firebirdsql/fbx/fbconn/ctxwatch"
@@ -22,6 +24,11 @@ type cancelDeadlineErrorConn struct {
 	setErr      error
 	resetErr    error
 	writeErr    error
+}
+
+func (c *cancelDeadlineErrorConn) Read([]byte) (int, error) {
+	<-c.deadlineSet
+	return 0, os.ErrDeadlineExceeded
 }
 
 func (c *cancelDeadlineErrorConn) Write(b []byte) (int, error) {
@@ -97,8 +104,282 @@ func TestSendCancelOperationDeadlineErrors(t *testing.T) {
 	}
 }
 
+func TestCancelRequestKeepsFallbackReadDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, peer := net.Pipe()
+		defer func() { _ = client.Close() }()
+		defer func() { _ = peer.Close() }()
+		conn := newCancelOperationTestFbConn(client)
+		h := &CancelRequestContextWatcherHandler{Conn: conn, DeadlineDelay: time.Second}
+
+		// Delay the return from writing op_cancel until after the deadline.
+		writer := &blockFirstWriteConn{writeStarted: make(chan struct{}), releaseWrite: make(chan struct{})}
+		conn.writer.Reset(writer)
+		h.HandleCancel(t.Context())
+		<-writer.writeStarted
+		time.Sleep(h.DeadlineDelay)
+		synctest.Wait()
+		close(writer.releaseWrite)
+		<-h.cancelFinishedChan
+
+		// The outstanding operation must still time out, even with data available.
+		go func() { _, _ = peer.Write([]byte{1}) }()
+		var buf [1]byte
+		_, err := conn.bgReader.Read(buf[:])
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		h.HandleUnwatchAfterCancel()
+		_, err = conn.bgReader.Read(buf[:])
+		require.NoError(t, err)
+	})
+}
+
+func TestManualCancelRequestKeepsReadDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, peer := net.Pipe()
+		defer func() { _ = client.Close() }()
+		defer func() { _ = peer.Close() }()
+		conn := newCancelOperationTestFbConn(client)
+		type wrapped struct{ *DeadlineContextWatcherHandler }
+		conn.config = &Config{BuildContextWatcherHandler: func(c *FbConn) ctxwatch.Handler {
+			return &wrapped{&DeadlineContextWatcherHandler{Conn: c.Conn()}}
+		}}
+		conn.initContextWatcher()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		conn.contextWatcher.Watch(ctx)
+		defer conn.contextWatcher.Unwatch()
+
+		writer := &blockFirstWriteConn{writeStarted: make(chan struct{}), releaseWrite: make(chan struct{})}
+		conn.writer.Reset(writer)
+		done := make(chan error, 1)
+		go func() { done <- conn.CancelRequest(ctx) }()
+		<-writer.writeStarted
+		cancel()
+		synctest.Wait()
+		close(writer.releaseWrite)
+		require.NoError(t, <-done)
+		go func() { _, _ = peer.Write([]byte{1}) }()
+		_, err := conn.bgReader.Read(make([]byte, 1))
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	})
+}
+
+func TestLatePingCancellationDoesNotInterruptCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, peer := net.Pipe()
+		defer func() { _ = client.Close() }()
+		defer func() { _ = peer.Close() }()
+		conn := newCancelOperationTestFbConn(client)
+		cfg, err := ParseConfig("database=employee")
+		require.NoError(t, err)
+		conn.config = cfg
+		conn.initContextWatcher()
+
+		// Hold the write until the background reader has buffered the Ping reply
+		// and is waiting for more data. Cancellation interrupts that extra read.
+		writer := &blockFirstWriteConn{writeStarted: make(chan struct{}), releaseWrite: make(chan struct{})}
+		conn.writer.Reset(writer)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- conn.Ping(ctx) }()
+		<-writer.writeStarted
+		require.NoError(t, writeProbeResponse(fbproto.NewXDRWriter(peer), 0))
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		close(writer.releaseWrite)
+		require.NoError(t, <-done)
+
+		conn.writer.Reset(client)
+		tx := &FBTransaction{Connection: conn, Handle: 42}
+		go func() { done <- tx.Commit(t.Context()) }()
+		r := fbproto.NewXDRReader(peer)
+		for _, want := range []int{fbproto.Op_commit, tx.Handle} {
+			got, err := r.ReadInt32()
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		}
+		synctest.Wait()
+		require.Empty(t, done, "Commit must wait for its own reply")
+		require.NoError(t, writeProbeResponse(fbproto.NewXDRWriter(peer), 0))
+		require.NoError(t, <-done)
+		require.True(t, tx.Closed)
+	})
+}
+
+func TestCheckConnDeadlineReset(t *testing.T) {
+	for _, resetErr := range []error{nil, errors.New("reset failed")} {
+		synctest.Test(t, func(t *testing.T) {
+			wire := &cancelDeadlineErrorConn{deadlineSet: make(chan struct{}), resetErr: resetErr}
+			cfg, err := ParseConfig("database=employee")
+			require.NoError(t, err)
+			conn, err := Construct(&HijackedConn{Conn: wire, Config: cfg, Client: fbproto.NewClient(wire, wire, nil)})
+			require.NoError(t, err)
+			defer conn.asyncClose()
+
+			err = conn.CheckConn()
+			require.ErrorIs(t, err, resetErr)
+			require.Equal(t, resetErr != nil, conn.IsClosed())
+		})
+	}
+}
+
+func TestPingAndEventIOErrors(t *testing.T) {
+	for _, op := range []string{"Ping", "ConnectRequest", "QueueEvent", "CancelEvent"} {
+		for _, tc := range []struct{ phase, outcome string }{
+			{"write", "active"},
+			{"write", "canceled"},
+			{"write", "deadline"},
+			{"read", "active"},
+		} {
+			t.Run(op+"/"+tc.phase+"/"+tc.outcome, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctx, interrupt, want := serviceContextTestContext(t, tc.outcome)
+					ioErr := &fbconnError{err: os.ErrDeadlineExceeded, safeToRetry: true}
+					wire := &prepareCleanupTestConn{cancelOnWrite: interrupt}
+					conn := newDetachTestConn(wire)
+					if tc.phase == "read" {
+						conn.client.Rebind(iotest.ErrReader(ioErr), conn.writer)
+					} else {
+						wire.writeErr = ioErr
+					}
+					var err error
+					switch op {
+					case "Ping":
+						err = conn.Ping(ctx)
+					case "ConnectRequest":
+						err = conn.QueueEvent(ctx, &EventHandle{})
+					case "QueueEvent":
+						conn.eventChannel = &eventChannel{}
+						handle := &EventHandle{eventNameBytes: []byte("evt")}
+						err = conn.QueueEvent(ctx, handle)
+						require.Zero(t, handle.EventID())
+					case "CancelEvent":
+						conn.eventChannel = &eventChannel{}
+						err = conn.CancelEvent(ctx, &EventHandle{localID: 1})
+					}
+					require.ErrorIs(t, err, ioErr)
+					if want != nil {
+						require.ErrorIs(t, err, want)
+					} else {
+						require.NotErrorIs(t, err, context.Canceled)
+						require.NotErrorIs(t, err, context.DeadlineExceeded)
+					}
+					require.Equal(t, want != context.Canceled, Timeout(err))
+					require.False(t, SafeToRetry(err))
+					require.True(t, conn.IsClosed())
+					waitCleanupDone(t, conn)
+				})
+			})
+		}
+	}
+}
+
+func TestEventDeadlineResetFailure(t *testing.T) {
+	for _, op := range []string{"ConnectRequest", "QueueEvent", "CancelEvent"} {
+		t.Run(op, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			resetErr := &fbconnError{msg: "reset failed", safeToRetry: true}
+			wire := &cancelDeadlineErrorConn{cancel: cancel, deadlineSet: make(chan struct{}), resetErr: resetErr}
+			cfg, err := ParseConfig("database=employee")
+			require.NoError(t, err)
+			cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+				t.Fatal("dialed the event channel after the main connection closed")
+				return nil, resetErr
+			}
+			conn, err := Construct(&HijackedConn{Conn: wire, Config: cfg, Client: fbproto.NewClient(wire, wire, nil)})
+			require.NoError(t, err)
+			defer conn.asyncClose()
+			// A successful response is already available when Unwatch resets the deadline.
+			conn.peekedMsg = &fbproto.OpResponse{Data: []byte{0, 0, 0, 1}}
+			if op != "ConnectRequest" {
+				conn.eventChannel = &eventChannel{}
+			}
+			handle := &EventHandle{eventNameBytes: []byte("evt")}
+			if op == "CancelEvent" {
+				handle.assignNewLocalID()
+				require.NoError(t, conn.CancelEvent(ctx, handle))
+			} else {
+				err = conn.QueueEvent(ctx, handle)
+				require.ErrorIs(t, err, resetErr)
+				require.False(t, SafeToRetry(err))
+			}
+			require.Zero(t, handle.EventID())
+			require.True(t, conn.IsClosed())
+			waitCleanupDone(t, conn)
+		})
+	}
+}
+
+func TestDeadlineResetAfterSuccessfulReply(t *testing.T) {
+	for _, step := range []string{"Begin", "StartTransaction", "CreateBlob", "Batch.Create", "Batch.Send", "Execute", "Commit"} {
+		t.Run(step, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			resetErr := &fbconnError{msg: "reset failed", safeToRetry: true}
+			wire := &cancelDeadlineErrorConn{cancel: cancel, deadlineSet: make(chan struct{}), resetErr: resetErr}
+			cfg, err := ParseConfig("database=employee")
+			require.NoError(t, err)
+			cfg.Autocommit = true
+			enc, err := fbproto.NewEncoding("UTF8")
+			require.NoError(t, err)
+			conn, err := Construct(&HijackedConn{Conn: wire, Config: cfg, Client: fbproto.NewClient(wire, wire, enc)})
+			require.NoError(t, err)
+			defer conn.asyncClose()
+			conn.peekedMsg = &fbproto.OpResponse{Object: 42}
+			tx := &FBTransaction{Connection: conn, Handle: 42}
+			if step != "Begin" && step != "StartTransaction" {
+				conn.internalTransaction = tx
+			}
+
+			switch step {
+			case "Begin", "Execute":
+				err = conn.ExecImmediate(ctx, "update t set v = 1")
+				require.False(t, conn.ActiveExplicitTx())
+			case "StartTransaction":
+				tx, err = conn.StartTransaction(ctx)
+				require.Nil(t, tx)
+			case "CreateBlob":
+				var blob FBBlob
+				blob, _, err = conn.CreateBlob(ctx, tx, nil)
+				require.Nil(t, blob)
+			case "Batch.Create", "Batch.Send":
+				var syncReply bytes.Buffer
+				require.NoError(t, writeProbeResponse(fbproto.NewXDRWriter(&syncReply), 0))
+				conn.client.Rebind(&syncReply, conn.writer)
+				conn.protocolVersion = fbproto.PROTOCOL_VERSION17
+				info := &StatementInfo{
+					ParametersDescriptors: []fbproto.FieldDescriptor{{Type: fbproto.SQL_TYPE_LONG, Length: 4}},
+				}
+				st := &Statement{conn: conn, Description: &StatementDescription{StatementHandle: 42, StatementInfo: info}}
+				b := st.NewBatch(BatchConfig{})
+				if step == "Batch.Create" {
+					err = b.Create(ctx)
+				} else {
+					b.state = batchStateCreated
+					err = b.Send(ctx, [][]byte{{0, 0, 0, 1}})
+				}
+			case "Commit":
+				err = conn.commitInternalTx(ctx, tx)
+				require.NoError(t, err, "the server confirmed the commit")
+				require.True(t, tx.Closed)
+			}
+			require.True(t, conn.IsClosed())
+			if step != "Commit" {
+				require.ErrorIs(t, err, context.Canceled)
+				require.ErrorIs(t, err, ErrConnClosed)
+				require.ErrorIs(t, err, resetErr)
+				require.Equal(t, step == "Begin", SafeToRetry(err))
+			}
+			waitCleanupDone(t, conn)
+		})
+	}
+}
+
 func TestPingDeadlineErrors(t *testing.T) {
-	failure := errors.New("deadline failed")
+	failure := &fbconnError{msg: "deadline failed", safeToRetry: true}
 	writeErr := errors.New("ping write failed")
 	for _, tt := range []struct {
 		name              string

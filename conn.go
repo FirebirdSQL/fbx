@@ -774,11 +774,7 @@ optionLoop:
 		invalidateSQL = st.Description.SQL
 		if temporary {
 			defer func() {
-				if cleanupErr := st.Deallocate(ctx); cleanupErr != nil {
-					// Exec owns the only handle that could retry this release.
-					c.die()
-					err = operationerror.Join(err, cleanupErr)
-				}
+				err = c.finishExecCleanup(ctx, err, st.Deallocate(ctx))
 			}()
 		}
 		commandTag, err = c.execPrepared(ctx, tx, st, arguments)
@@ -786,11 +782,25 @@ optionLoop:
 	if mayStartImplicitTx && err != nil {
 		// Canceling before Prepare or Execute can leave the transaction open
 		// even when the SQL is safe to retry.
-		if rbErr := c.fbConn.RollbackAutocommitTx(ctx); rbErr != nil && !errors.Is(err, rbErr) {
-			err = operationerror.Join(err, rbErr)
-		}
+		err = c.fbConn.RollbackAutocommitTx(ctx, err)
 	}
 	return commandTag, err
+}
+
+// finishExecCleanup handles resources the caller cannot release again.
+func (c *Conn) finishExecCleanup(ctx context.Context, cause, cleanupErr error) error {
+	if cleanupErr == nil {
+		return cause
+	}
+	ctxErr := ctx.Err()
+	c.die()
+	err := operationerror.Join(cause, cleanupErr)
+	if ctxErr != nil && errors.Is(cleanupErr, fbconn.ErrConnClosed) && !fbconn.Timeout(cause) {
+		// The watcher can close the connection after a successful reply.
+		// A network timeout was already classified before connection cleanup.
+		err = operationerror.WithContext(err, ctxErr)
+	}
+	return err
 }
 
 // resolveStatement gives registered names precedence over the execution mode.
@@ -847,6 +857,9 @@ func (c *Conn) getCachedStatement(ctx context.Context, tx *dbTx, sql string) (*f
 func (c *Conn) execPrepared(ctx context.Context, tx *dbTx, st *fbconn.Statement, arguments []any) (fbconn.QueryStatus, error) {
 	err := c.eqb.Build(ctx, c, tx, c.typeMap, st.Description, arguments)
 	if err != nil {
+		if !c.IsClosed() {
+			err = operationerror.WithContext(err, ctx.Err())
+		}
 		return fbconn.QueryStatus{}, err
 	}
 
@@ -1081,6 +1094,10 @@ func (c *Conn) deallocateInvalidatedCachedStatements(ctx context.Context) error 
 	for _, st := range invalidatedStatements {
 		if err := c.deallocatePreparedStatement(ctx, st); err != nil {
 			return err
+		}
+		// Unwatch may close the connection after the drop. The new SQL has not been sent.
+		if c.IsClosed() {
+			return operationerror.WithRetry(operationerror.WithContext(fbconn.ErrConnClosed, ctx.Err()), true)
 		}
 	}
 

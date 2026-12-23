@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/firebirdsql/fbx/fbproto"
+	"github.com/firebirdsql/fbx/internal/operationerror"
 )
 
 // SafeToRetry reports whether the failed call is guaranteed not to have sent its
@@ -25,11 +26,12 @@ func SafeToRetry(err error) bool {
 	return false
 }
 
-// Timeout checks if err was caused by a timeout. To be specific, it is true if err was caused within fbconn by a
-// context.DeadlineExceeded or an implementer of net.Error where Timeout() is true.
+// Timeout reports whether err contains a context deadline or network timeout
+// detected by fbconn. Manual cancellation alone returns false.
+// Timeouts from application code such as ValidateConnect, AfterConnect or a
+// service output writer count only if a nested fbconn call marked them.
 func Timeout(err error) bool {
-	var timeoutErr *errTimeout
-	return errors.As(err, &timeoutErr)
+	return operationerror.IsTimeout(err)
 }
 
 type FbError struct {
@@ -144,10 +146,32 @@ func (e *ConnectError) Unwrap() error {
 	return e.err
 }
 
+// A retryable failure on one host cannot authorize repeating work on another.
+func joinConnectErrors(attempts []error) error {
+	err := errors.Join(attempts...)
+	if len(attempts) < 2 {
+		return err
+	}
+	for _, attempt := range attempts {
+		if !SafeToRetry(attempt) {
+			return operationerror.WithRetry(err, false)
+		}
+	}
+	return err
+}
+
 type perDialConnectError struct {
 	address          string
 	originalHostname string
 	err              error
+}
+
+func (c *connectOneConfig) wrapError(msg string, err error) *perDialConnectError {
+	return &perDialConnectError{
+		address:          c.address,
+		originalHostname: c.originalHostname,
+		err:              fmt.Errorf("%s: %w", msg, err),
+	}
 }
 
 func (e *perDialConnectError) Error() string {
@@ -210,17 +234,36 @@ func (e *ParseConfigError) Unwrap() error {
 	return e.err
 }
 
-func normalizeTimeoutError(ctx context.Context, err error) error {
+// networkContextError keeps the original network failure and its retry policy
+// when the context also ends. Classify each attempt before joining failures.
+func networkContextError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return operationerror.WithContext(err, ctxErr)
+	}
+	if isNetworkTimeout(err) && !Timeout(err) {
+		return operationerror.MarkTimeout(err)
+	}
+	return err
+}
+
+func isNetworkTimeout(err error) bool {
 	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func normalizeTimeoutError(ctx context.Context, err error) error {
+	if isNetworkTimeout(err) {
 		switch ctx.Err() {
 		case context.Canceled:
 			// Since the timeout was caused by a context cancellation, the actual error is context.Canceled not the timeout error.
 			return context.Canceled
 		case context.DeadlineExceeded:
-			return &errTimeout{err: ctx.Err()}
+			return operationerror.MarkTimeout(ctx.Err())
 		default:
-			return &errTimeout{err: err}
+			return operationerror.MarkTimeout(err)
 		}
 	}
 	return err
@@ -236,8 +279,7 @@ func normalizeConnClosedError(err error) error {
 	}
 
 	// Keep timeout errors intact.
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
+	if isNetworkTimeout(err) {
 		return err
 	}
 
@@ -280,24 +322,6 @@ func (e *fbconnError) Unwrap() error {
 	return e.err
 }
 
-// errTimeout occurs when an error was caused by a timeout. Specifically, it wraps an error which is
-// context.Canceled, context.DeadlineExceeded, or an implementer of net.Error where Timeout() is true.
-type errTimeout struct {
-	err error
-}
-
-func (e *errTimeout) Error() string {
-	return fmt.Sprintf("timeout: %s", e.err.Error())
-}
-
-func (e *errTimeout) SafeToRetry() bool {
-	return SafeToRetry(e.err)
-}
-
-func (e *errTimeout) Unwrap() error {
-	return e.err
-}
-
 type contextAlreadyDoneError struct {
 	err error
 }
@@ -314,9 +338,14 @@ func (e *contextAlreadyDoneError) Unwrap() error {
 	return e.err
 }
 
-// newContextAlreadyDoneError double-wraps a context error in `contextAlreadyDoneError` and `errTimeout`.
-func newContextAlreadyDoneError(ctx context.Context) (err error) {
-	return &errTimeout{&contextAlreadyDoneError{err: ctx.Err()}}
+// newContextAlreadyDoneError marks a request stopped before it was sent.
+func newContextAlreadyDoneError(ctx context.Context) error {
+	ctxErr := ctx.Err()
+	err := &contextAlreadyDoneError{err: ctxErr}
+	if ctxErr == context.DeadlineExceeded {
+		return operationerror.MarkTimeout(err)
+	}
+	return err
 }
 
 func redactPW(connString string) string {

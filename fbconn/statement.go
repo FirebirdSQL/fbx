@@ -173,23 +173,18 @@ func (st *Statement) Exec(ctx context.Context, paramValues [][]byte) *ResultRead
 	}
 
 	tx := st.transaction
+	startedTx := false
 	if tx == nil {
-		if _, err := st.conn.ensureInternalTransaction(ctx, nil, false); err != nil {
-			rr := &ResultReader{
-				fbConn: st.conn,
-				ctx:    ctx,
-			}
+		tx, startedTx, err = st.conn.ensureInternalTransaction(ctx, nil, false)
+		if err != nil {
 			rr.concludeCommand(QueryStatus{}, err)
 			rr.closed = true
 			return rr
 		}
-		tx = st.conn.internalTransaction
 	}
 	rr = st.ExecTx(ctx, tx, paramValues)
 	if rr.err != nil {
-		if rbErr := st.conn.rollbackInternalTxIfAutocommitOnError(ctx, tx, rr.err); rbErr != nil {
-			rr.err = operationerror.Join(rr.err, fmt.Errorf("rollback internal tx: %w", rbErr))
-		}
+		rr.err = st.conn.rollbackAfterOperationError(ctx, tx, startedTx, rr.err)
 	}
 	return rr
 }
@@ -344,8 +339,7 @@ func (st *Statement) internalExecTx(ctx context.Context, tx *FBTransaction, rr *
 		err = st.conn.withWriteLockAndFlush(writeExecute)
 	}
 	if err != nil {
-		st.conn.asyncClose()
-		rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(ctx, err))
+		rr.concludeCommand(QueryStatus{}, st.conn.asyncCloseAfterWrite(ctx, err))
 		rr.closed = true
 		return rr
 	}
@@ -360,8 +354,7 @@ func (st *Statement) internalExecTx(ctx context.Context, tx *FBTransaction, rr *
 
 	msg, err := st.conn.receiveMessage()
 	if err != nil {
-		st.conn.asyncCloseAfterRead(ctx, err)
-		rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(ctx, err))
+		rr.concludeCommand(QueryStatus{}, st.conn.asyncCloseAfterRead(ctx, err))
 		rr.closed = true
 		return rr
 	}
@@ -382,8 +375,7 @@ func (st *Statement) internalExecTx(ctx context.Context, tx *FBTransaction, rr *
 				err = fmt.Errorf("unexpected SQL response message count: %d", r.Messages)
 			}
 			if err != nil {
-				st.conn.asyncCloseAfterRead(ctx, err)
-				rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(ctx, err))
+				rr.concludeCommand(QueryStatus{}, st.conn.asyncCloseAfterRead(ctx, err))
 				rr.closed = true
 				return rr
 			}
@@ -483,8 +475,9 @@ func (st *Statement) internalClose(ctx context.Context, closeOption int) error {
 		return nil
 	})
 	if err != nil {
+		err = networkContextError(ctx, err)
 		st.conn.asyncClose()
-		return normalizeTimeoutError(ctx, err)
+		return operationerror.WithRetry(err, false)
 	}
 
 	if st.closed {
@@ -498,49 +491,20 @@ func (st *Statement) Deallocate(ctx context.Context) error {
 	return st.internalClose(ctx, fbproto.DSQL_drop)
 }
 
-// deallocateLocked frees the statement assuming the caller already holds the conn lock.
-// Used by internal paths that prepare/exec/free a statement inside a single locked operation.
-func (st *Statement) deallocateLocked(ctx context.Context) error {
-	if st.closed {
-		return nil
-	}
-	if st.conn.IsClosed() {
-		return ErrConnClosed
-	}
-	if err := st.conn.client.WriteMessage(&fbproto.OpFreeStatement{
-		StatementHandle: st.Description.StatementHandle,
-		Option:          fbproto.DSQL_drop,
-	}); err != nil {
-		st.conn.asyncClose()
-		return err
-	}
-	if err := st.conn.flushWithPotentialWriteReadDeadlock(); err != nil {
-		st.conn.asyncClose()
-		st.cursorTransaction = nil
-		st.closed = true
-		return err
-	}
-	st.cursorTransaction = nil
-	st.closed = true
-	delete(st.conn.activeStatements, st)
-	return nil
-}
-
 // CloseCursor close opened cursor without deallocating statement on server
 func (st *Statement) CloseCursor(ctx context.Context) error {
 	return st.internalClose(ctx, fbproto.DSQL_close)
 }
 
-// freeStatementHandleLocked sends op_free_statement DSQL_drop for a raw server-side
-// statement handle that has no corresponding *Statement Go object yet. Caller must
-// hold the conn lock. On any wire error the conn is asyncClose'd.
+// freeStatementHandleLocked drops a server-side statement under the caller's lock
+// and watcher. If the drop cannot be sent, it discards the connection.
 func (fbConn *FbConn) freeStatementHandleLocked(ctx context.Context, handle int) error {
 	if fbConn.IsClosed() {
 		return ErrConnClosed
 	}
 	if err := ctx.Err(); err != nil {
 		fbConn.asyncClose()
-		return err
+		return normalizeTimeoutError(ctx, err)
 	}
 	if err := fbConn.withWriteLockAndFlush(func() error {
 		return fbConn.client.WriteMessage(&fbproto.OpFreeStatement{
@@ -548,8 +512,9 @@ func (fbConn *FbConn) freeStatementHandleLocked(ctx context.Context, handle int)
 			Option:          fbproto.DSQL_drop,
 		})
 	}); err != nil {
+		err = networkContextError(ctx, err)
 		fbConn.asyncClose()
-		return normalizeTimeoutError(ctx, err)
+		return operationerror.WithRetry(err, false)
 	}
 	return nil
 }

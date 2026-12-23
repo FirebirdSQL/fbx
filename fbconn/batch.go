@@ -151,17 +151,25 @@ func (b *Batch) NeedsReset() bool {
 // In autocommit mode, a transaction started only for this preparation is rolled
 // back before returning. An existing transaction is left to its owner.
 func (fbConn *FbConn) PrepareBatchStatement(ctx context.Context, sql string) (*Statement, error) {
-	startedTx := fbConn.internalTransaction == nil || fbConn.internalTransaction.Closed
-	tx, err := fbConn.ensureInternalTransaction(ctx, nil, false)
+	tx, startedTx, err := fbConn.ensureInternalTransaction(ctx, nil, false)
 	if err != nil {
 		return nil, err
 	}
 	st, err := fbConn.prepareTx(ctx, tx, sql, statementScopeConnection)
 	if startedTx {
-		err = operationerror.Join(err, fbConn.rollbackOwnedInternalTx(ctx, tx))
+		prepareErr := err
+		err = fbConn.rollbackInternalTx(ctx, tx, prepareErr, "")
+		if prepareErr == nil {
+			// A cleanup failure cannot authorize repeating a successful prepare.
+			err = operationerror.WithRetry(err, false)
+		}
 	}
 	if err != nil {
 		return nil, err
+	}
+	// Even a confirmed metadata rollback can leave the statement unusable.
+	if fbConn.IsClosed() {
+		return nil, fbConn.closedOperationError(ctx)
 	}
 	return st, nil
 }
@@ -199,7 +207,7 @@ func (b *Batch) checkCreate() error {
 }
 
 func (b *Batch) createOnWire(ctx context.Context, parameterBuffer []byte) error {
-	return b.withConn(ctx, func() error {
+	err := b.withConn(ctx, func() error {
 		batchBLR, err := b.st.Description.StatementInfo.GetParametersBlr(nil)
 		if err != nil {
 			return err
@@ -216,8 +224,7 @@ func (b *Batch) createOnWire(ctx context.Context, parameterBuffer []byte) error 
 			}
 			return b.st.conn.client.WriteMessage(&fbproto.OpPing{})
 		}); err != nil {
-			b.st.conn.asyncClose()
-			return err
+			return b.st.conn.asyncCloseAfterWrite(ctx, err)
 		}
 		created, err := b.receiveTwoGenericResponses(ctx)
 		if created {
@@ -225,6 +232,10 @@ func (b *Batch) createOnWire(ctx context.Context, parameterBuffer []byte) error 
 		}
 		return err
 	})
+	if err == nil && b.st.conn.IsClosed() {
+		return b.st.conn.closedOperationError(ctx)
+	}
+	return err
 }
 
 func (b *Batch) Create(ctx context.Context) error {
@@ -327,7 +338,7 @@ func (b *Batch) Send(ctx context.Context, rows [][]byte) error {
 		return err
 	}
 
-	return b.withConn(ctx, func() error {
+	err := b.withConn(ctx, func() error {
 		b.bufferState = batchBufferNeedsReset
 		if err := b.st.conn.withWriteLockAndFlush(func() error {
 			if err := b.st.conn.client.WriteMessage(&fbproto.OpBatchMsg{
@@ -338,8 +349,7 @@ func (b *Batch) Send(ctx context.Context, rows [][]byte) error {
 			}
 			return b.writeBatchSyncMessage()
 		}); err != nil {
-			b.st.conn.asyncClose()
-			return err
+			return b.st.conn.asyncCloseAfterWrite(ctx, err)
 		}
 		_, err := b.receiveTwoGenericResponses(ctx)
 		if err == nil {
@@ -347,6 +357,10 @@ func (b *Batch) Send(ctx context.Context, rows [][]byte) error {
 		}
 		return err
 	})
+	if err == nil && b.st.conn.IsClosed() {
+		return b.st.conn.closedOperationError(ctx)
+	}
+	return err
 }
 
 func (b *Batch) writeBatchSyncMessage() error {
@@ -361,7 +375,7 @@ func (b *Batch) Execute(ctx context.Context, tx *FBTransaction) (*BatchCompletio
 		return nil, err
 	}
 
-	execTx, err := b.resolveTx(ctx, tx)
+	execTx, startedTx, err := b.resolveTx(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -375,8 +389,7 @@ func (b *Batch) Execute(ctx context.Context, tx *FBTransaction) (*BatchCompletio
 				TransactionHandle: execTx.Handle,
 			})
 		}); err != nil {
-			b.st.conn.asyncClose()
-			return err
+			return b.st.conn.asyncCloseAfterWrite(ctx, err)
 		}
 
 		completion, err = b.receiveCompletion(ctx)
@@ -391,13 +404,13 @@ func (b *Batch) Execute(ctx context.Context, tx *FBTransaction) (*BatchCompletio
 		err = operationerror.Join(errBatchExecutionFailed, normalizeTimeoutError(ctx, ctx.Err()))
 	}
 	if err != nil || completion.HasErrors() {
-		if rbErr := b.st.conn.rollbackOwnedInternalTx(ctx, execTx); rbErr != nil {
-			if err == nil {
-				err = errBatchExecutionFailed
-			}
-			err = operationerror.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
+		resultErr := b.st.conn.rollbackAfterOperationError(ctx, execTx, startedTx, err)
+		// Row errors live in the completion. Report them in the error chain
+		// only when rollback also failed.
+		if err == nil && resultErr != nil {
+			resultErr = operationerror.Join(errBatchExecutionFailed, resultErr)
 		}
-		return completion, err
+		return completion, resultErr
 	}
 
 	if execTx == b.st.conn.internalTransaction && b.st.conn.config.Autocommit && !b.st.conn.explicitTransaction {
@@ -458,8 +471,7 @@ func (b *Batch) sendReleaseOp(ctx context.Context, op int) error {
 			}
 			return b.st.conn.client.WriteMessage(&fbproto.OpPing{})
 		}); err != nil {
-			b.st.conn.asyncClose()
-			return err
+			return b.st.conn.asyncCloseAfterWrite(ctx, err)
 		}
 		released, err := b.receiveTwoGenericResponses(ctx)
 		if released {
@@ -475,8 +487,7 @@ func (b *Batch) sendReleaseOp(ctx context.Context, op int) error {
 func (b *Batch) receiveGenericResponse(ctx context.Context) error {
 	msg, err := b.st.conn.receiveMessage()
 	if err != nil {
-		b.st.conn.asyncCloseAfterRead(ctx, err)
-		return normalizeTimeoutError(ctx, err)
+		return b.st.conn.asyncCloseAfterRead(ctx, err)
 	}
 	switch m := msg.(type) {
 	case *fbproto.OpResponse:
@@ -504,15 +515,17 @@ func (b *Batch) withConn(ctx context.Context, fn func() error) (err error) {
 		return err
 	}
 	defer b.st.conn.unlock()
-	defer func() {
-		if err != nil && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
-			err = operationerror.Join(err, normalizeTimeoutError(ctx, ctx.Err()))
-		}
-	}()
 
 	if err := b.st.conn.beforeRequest(ctx); err != nil {
-		return err
+		return operationerror.WithContext(err, ctx.Err())
 	}
+
+	defer func() {
+		// Network timeouts were classified before closing the connection.
+		if err != nil && ctx.Err() != nil && !Timeout(err) {
+			err = operationerror.WithContext(err, ctx.Err())
+		}
+	}()
 
 	if ctx != context.Background() {
 		select {
@@ -524,14 +537,13 @@ func (b *Batch) withConn(ctx context.Context, fn func() error) (err error) {
 		defer b.st.conn.contextWatcher.Unwatch()
 	}
 
-	return operationerror.WithRetry(normalizeTimeoutError(ctx, fn()), false)
+	return operationerror.WithRetry(fn(), false)
 }
 
 func (b *Batch) receiveCompletion(ctx context.Context) (*BatchCompletion, error) {
 	msg, err := b.st.conn.receiveMessage()
 	if err != nil {
-		b.st.conn.asyncCloseAfterRead(ctx, err)
-		return nil, normalizeTimeoutError(ctx, err)
+		return nil, b.st.conn.asyncCloseAfterRead(ctx, err)
 	}
 
 	switch m := msg.(type) {
@@ -549,21 +561,21 @@ func (b *Batch) receiveCompletion(ctx context.Context) (*BatchCompletion, error)
 	}
 }
 
-func (b *Batch) resolveTx(ctx context.Context, tx *FBTransaction) (*FBTransaction, error) {
+func (b *Batch) resolveTx(ctx context.Context, tx *FBTransaction) (*FBTransaction, bool, error) {
 	if tx != nil {
 		if tx.Connection != b.st.conn {
-			return nil, fmt.Errorf("batch transaction belongs to another connection")
+			return nil, false, fmt.Errorf("batch transaction belongs to another connection")
 		}
 		if tx.Closed {
-			return nil, ErrTransactionClosed
+			return nil, false, ErrTransactionClosed
 		}
-		return tx, nil
+		return tx, false, nil
 	}
 	if b.st.transaction != nil {
 		if b.st.transaction.Closed {
-			return nil, ErrTransactionClosed
+			return nil, false, ErrTransactionClosed
 		}
-		return b.st.transaction, nil
+		return b.st.transaction, false, nil
 	}
 	return b.st.conn.ensureInternalTransaction(ctx, nil, false)
 }

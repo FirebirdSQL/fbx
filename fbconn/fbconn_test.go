@@ -415,6 +415,45 @@ func TestConnectWithValidateConnect(t *testing.T) {
 	}
 }
 
+func TestConnectCallbackError(t *testing.T) {
+	for _, name := range []string{"ValidateConnect", "AfterConnect"} {
+		for _, outcome := range []string{"active", "canceled", "ping deadline"} {
+			t.Run(name+"/"+outcome, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				config, err := fbconn.ParseConfig(os.Getenv("FBX_TEST_DATABASE"))
+				require.NoError(t, err)
+				callbackErr := fmt.Errorf("application deadline: %w", context.DeadlineExceeded)
+				callback := func(ctx context.Context, c *fbconn.FbConn) error {
+					switch outcome {
+					case "canceled":
+						cancel()
+					case "ping deadline":
+						expired, stop := context.WithDeadline(ctx, time.Time{})
+						defer stop()
+						callbackErr = c.Ping(expired)
+						require.ErrorIs(t, callbackErr, context.DeadlineExceeded)
+						require.True(t, fbconn.SafeToRetry(callbackErr))
+					}
+					return callbackErr
+				}
+				if name == "ValidateConnect" {
+					config.ValidateConnect = callback
+				} else {
+					config.AfterConnect = callback
+				}
+
+				conn, err := fbconn.ConnectConfig(ctx, config)
+				require.Nil(t, conn)
+				require.ErrorIs(t, err, callbackErr)
+				require.Equal(t, outcome == "canceled", errors.Is(err, context.Canceled))
+				require.Equal(t, outcome == "ping deadline", fbconn.Timeout(err))
+				require.False(t, fbconn.SafeToRetry(err))
+			})
+		}
+	}
+}
+
 func TestConnectWithValidateConnectTargetSessionAttrsReadWrite(t *testing.T) {
 	t.Parallel()
 
@@ -2248,51 +2287,32 @@ func TestCancelRequestContextWatcherHandler(t *testing.T) {
 		require.True(t, fbConn.IsClosed())
 	})
 
-	t.Run("Late cancel does not affect next query", func(t *testing.T) {
-		config, err := fbconn.ParseConfig(os.Getenv("FBX_TEST_DATABASE"))
-		require.NoError(t, err)
-		config.BuildContextWatcherHandler = func(conn *fbconn.FbConn) ctxwatch.Handler {
-			return &fbconn.CancelRequestContextWatcherHandler{
-				Conn:               conn,
-				CancelRequestDelay: 5 * time.Millisecond,
-				DeadlineDelay:      1000 * time.Millisecond,
-			}
-		}
-		config.ConnectTimeout = 5 * time.Second
-
-		fbConn, err := fbconn.ConnectConfig(context.Background(), config)
-		require.NoError(t, err)
-		defer closeConn(t, fbConn)
-
-		checkLateWatcherCancel(t, fbConn)
-	})
-
+	t.Run("Late cancel does not affect next query", checkLateWatcherCancel)
 	for i := 0; i < 10; i++ {
 		t.Run(fmt.Sprintf("Stress %d", i), func(t *testing.T) {
 			t.Parallel()
-
-			config, err := fbconn.ParseConfig(os.Getenv("FBX_TEST_DATABASE"))
-			require.NoError(t, err)
-			config.BuildContextWatcherHandler = func(conn *fbconn.FbConn) ctxwatch.Handler {
-				return &fbconn.CancelRequestContextWatcherHandler{
-					Conn:               conn,
-					CancelRequestDelay: 5 * time.Millisecond,
-					DeadlineDelay:      1000 * time.Millisecond,
-				}
-			}
-			config.ConnectTimeout = 5 * time.Second
-
-			fbConn, err := fbconn.ConnectConfig(context.Background(), config)
-			require.NoError(t, err)
-			defer closeConn(t, fbConn)
-
-			checkLateWatcherCancel(t, fbConn)
+			checkLateWatcherCancel(t)
 		})
 	}
 }
 
-func checkLateWatcherCancel(t *testing.T, conn *fbconn.FbConn) {
+func checkLateWatcherCancel(t *testing.T) {
 	t.Helper()
+	config, err := fbconn.ParseConfig(os.Getenv("FBX_TEST_DATABASE"))
+	require.NoError(t, err)
+	config.BuildContextWatcherHandler = func(conn *fbconn.FbConn) ctxwatch.Handler {
+		return &fbconn.CancelRequestContextWatcherHandler{
+			Conn:               conn,
+			CancelRequestDelay: 5 * time.Millisecond,
+			DeadlineDelay:      time.Second,
+		}
+	}
+	config.ConnectTimeout = 5 * time.Second
+
+	conn, err := fbconn.ConnectConfig(context.Background(), config)
+	require.NoError(t, err)
+	defer closeConn(t, conn)
+
 	st, release := prepareWatcherStatement(t, conn, "select 1, fbsleep(0.010) from rdb$database")
 	defer release()
 	for range 20 {

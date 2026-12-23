@@ -1,15 +1,21 @@
 package fbevent
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/firebirdsql/fbx"
 	"github.com/firebirdsql/fbx/fbconn"
+	"github.com/firebirdsql/fbx/fbproto"
+	"github.com/firebirdsql/fbx/internal/operationerror"
 	"github.com/stretchr/testify/require"
 )
 
@@ -253,6 +259,54 @@ func TestAddRemoveEventListenerWithDifferentClosuresFromSameLiteral(t *testing.T
 	require.NoError(t, m.RemoveEventListener(firstHandle))
 	require.Len(t, m.listeners["EVT"], 1)
 	require.Equal(t, secondHandle, m.listeners["EVT"][0].handle)
+}
+
+func TestQueuePreservesAuxiliaryDialErrorAfterWaitTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, err := fbconn.ParseConfig("database=employee")
+		require.NoError(t, err)
+		dialErr := operationerror.WithRetry(errors.New("auxiliary dial failed"), true)
+		cfg.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			<-ctx.Done()
+			return nil, dialErr
+		}
+		wire, peer := net.Pipe()
+		defer func() { _ = wire.Close() }()
+		defer func() { _ = peer.Close() }()
+		client := fbproto.NewClient(wire, wire, nil)
+		conn, err := fbconn.Construct(&fbconn.HijackedConn{
+			Conn: wire, Config: cfg, Client: client, ProtocolVersion: fbproto.PROTOCOL_VERSION13,
+		})
+		require.NoError(t, err)
+		h := &fbEventHandler{conn: conn, handle: &fbconn.EventHandle{}}
+
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.Equal(t, context.Canceled, h.queue(canceled))
+		expired, cancel := context.WithTimeoutCause(t.Context(), 0, errEventWaitTimeout)
+		defer cancel()
+		require.Equal(t, context.DeadlineExceeded, h.queue(expired))
+		require.False(t, conn.IsClosed())
+
+		var reply bytes.Buffer
+		w := fbproto.NewXDRWriter(&reply)
+		require.NoError(t, w.WriteInt32(fbproto.Op_response))
+		require.NoError(t, w.WriteInt32(0))
+		require.NoError(t, w.WriteInt64(0))
+		require.NoError(t, w.WriteBuffer([]byte{0, 0, 0, 1}))
+		require.NoError(t, w.WriteInt32(fbproto.Isc_arg_end))
+		client.Rebind(&reply, io.Discard)
+
+		ctx, cancel := context.WithTimeoutCause(t.Context(), time.Second, errEventWaitTimeout)
+		defer cancel()
+		err = h.queue(ctx)
+		require.ErrorIs(t, context.Cause(ctx), errEventWaitTimeout)
+		require.ErrorIs(t, err, dialErr)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.True(t, fbconn.Timeout(err))
+		require.True(t, fbconn.SafeToRetry(err))
+		require.True(t, conn.IsClosed())
+	})
 }
 
 func TestWaitForEventReturnsAsyncErrorWithoutTimeout(t *testing.T) {

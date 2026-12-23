@@ -10,10 +10,12 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/iotest"
 	"time"
 
+	"github.com/firebirdsql/fbx/fbconn/ctxwatch"
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -402,6 +404,17 @@ func TestBatchWriteFailureDisallowsRetry(t *testing.T) {
 	})
 }
 
+func requireBatchRequests(t *testing.T, transport *prepareCleanupTestConn, expected ...int) {
+	t.Helper()
+	r := fbproto.NewXDRReader(&transport.written)
+	for _, want := range expected {
+		got, err := r.ReadInt32()
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	require.Zero(t, transport.written.Len(), "unexpected data after the last batch request")
+}
+
 func TestBatchExecuteCommitFailurePreservesCompletion(t *testing.T) {
 	for _, phase := range []string{"lost_commit_reply", "canceled_before_commit"} {
 		t.Run(phase, func(t *testing.T) {
@@ -444,13 +457,7 @@ func TestBatchExecuteCommitFailurePreservesCompletion(t *testing.T) {
 			require.Empty(t, completion.Errors)
 			require.False(t, b.HasPending(), "the completion confirms that the server consumed the queue")
 
-			r := fbproto.NewXDRReader(&transport.written)
-			for _, want := range wantPacket {
-				got, err := r.ReadInt32()
-				require.NoError(t, err)
-				require.Equal(t, want, got)
-			}
-			require.Zero(t, transport.written.Len(), "no further messages after commit failure")
+			requireBatchRequests(t, transport, wantPacket...)
 		})
 	}
 }
@@ -510,6 +517,103 @@ func TestBatchSendCanceledWhileReadingSync(t *testing.T) {
 	require.True(t, b.st.conn.IsClosed())
 }
 
+func TestPrepareBatchStatementRollbackCanceled(t *testing.T) {
+	var replies, infoReply, rollbackReply bytes.Buffer
+	w := fbproto.NewXDRWriter(&replies)
+	require.NoError(t, writeProbeResponse(w, 42)) // BeginTx
+	require.NoError(t, writeProbeResponse(w, 1))  // AllocateStatement
+	require.NoError(t, writeProbeResponse(w, 0))  // Prepare
+	info := tagLengthValue(fbproto.Isc_info_sql_stmt_type, fbproto.Isc_info_sql_stmt_update)
+	require.NoError(t, writeProbeResponseData(fbproto.NewXDRWriter(&infoReply), 0, append(info, fbproto.Isc_info_end)))
+	require.NoError(t, writeProbeResponse(fbproto.NewXDRWriter(&rollbackReply), 0))
+
+	for _, step := range []string{"before rollback", "info reply", "rollback reply"} {
+		t.Run(step, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			info := &batchCancelReader{Reader: bytes.NewReader(infoReply.Bytes())}
+			rollback := &batchCancelReader{Reader: bytes.NewReader(rollbackReply.Bytes())}
+			b, transport := newBatchProtocolTest(t, io.MultiReader(bytes.NewReader(replies.Bytes()), info, rollback))
+			conn := b.st.conn
+			conn.config.Autocommit = true
+			conn.activeTransactions = make(map[*FBTransaction]struct{})
+			conn.activeStatements = make(map[*Statement]struct{})
+			conn.Encoding = conn.client.Encoding
+			if step == "before rollback" {
+				info.cancel = func() { conn.contextHandler = &cancelBeforeRollback{cancel: cancel} }
+			} else {
+				wire := &cancelDeadlineErrorConn{deadlineSet: make(chan struct{}), resetErr: net.ErrClosed}
+				conn.config.BuildContextWatcherHandler = func(*FbConn) ctxwatch.Handler {
+					return &DeadlineContextWatcherHandler{Conn: wire}
+				}
+				conn.initContextWatcher()
+				last := info
+				if step == "rollback reply" {
+					info.cancel = transport.written.Reset
+					last = rollback
+				}
+				last.cancel = func() { cancel(); <-wire.deadlineSet }
+			}
+			st, err := conn.PrepareBatchStatement(ctx, "update t set v = ?")
+			require.Nil(t, st)
+			require.ErrorIs(t, err, context.Canceled)
+			require.False(t, SafeToRetry(err), "the statement was already prepared")
+			require.True(t, conn.IsClosed())
+			if step != "before rollback" {
+				require.ErrorIs(t, err, ErrConnClosed)
+				require.ErrorIs(t, err, net.ErrClosed)
+			}
+			if step == "rollback reply" {
+				requireBatchRequests(t, transport, fbproto.Op_rollback, 42)
+			}
+		})
+	}
+}
+
+func writeBatchRowError(t *testing.T, w *fbproto.XDRWriter) {
+	t.Helper()
+	// Two rows, one affected record and one failure at index 1.
+	for _, n := range []int{fbproto.Op_batch_cs, 42, 2, 2, 1, 0, 1, -1, 1, fbproto.Isc_arg_gds, fbproto.Isc_cancelled, fbproto.Isc_arg_end} {
+		require.NoError(t, w.WriteInt32(n))
+	}
+}
+
+func TestBatchExecuteRowErrorRollback(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rollback_fails=%t", fails), func(t *testing.T) {
+			var input bytes.Buffer
+			w := fbproto.NewXDRWriter(&input)
+			writeBatchRowError(t, w)
+			if fails {
+				require.NoError(t, retryTestResponse(w, fbproto.Isc_deadlock))
+			} else {
+				require.NoError(t, writeProbeResponse(w, 0))
+			}
+			b, transport := newBatchProtocolTest(t, &input)
+			conn := b.st.conn
+			conn.config.Autocommit = true
+			conn.internalTransaction = &FBTransaction{Connection: conn, Handle: 43}
+			completion, err := b.Execute(t.Context(), nil)
+			requireBatchRequests(t, transport, fbproto.Op_batch_exec, 42, 43, fbproto.Op_rollback, 43)
+			require.NotNil(t, completion)
+			require.Equal(t, []int64{1, -1}, completion.UpdateCounts)
+			require.Len(t, completion.Errors, 1)
+			require.False(t, b.HasPending())
+			require.Equal(t, fails, conn.IsClosed())
+			if fails {
+				require.ErrorIs(t, err, errBatchExecutionFailed)
+				var fbErr *FbError
+				require.ErrorAs(t, err, &fbErr)
+				require.Contains(t, fbErr.GdsCodes, fbproto.Isc_deadlock)
+				require.False(t, SafeToRetry(err))
+			} else {
+				require.NoError(t, err, "row errors are reported in the completion")
+				require.False(t, conn.ActiveBoundTx())
+			}
+		})
+	}
+}
+
 func TestBatchExecuteCancellation(t *testing.T) {
 	for _, explicit := range []bool{false, true} {
 		for _, rowError := range []bool{false, true} {
@@ -517,9 +621,7 @@ func TestBatchExecuteCancellation(t *testing.T) {
 				var input bytes.Buffer
 				w := fbproto.NewXDRWriter(&input)
 				if rowError {
-					for _, n := range []int{fbproto.Op_batch_cs, 42, 2, 2, 1, 0, 1, -1, 1, fbproto.Isc_arg_gds, fbproto.Isc_cancelled, fbproto.Isc_arg_end} {
-						require.NoError(t, w.WriteInt32(n))
-					}
+					writeBatchRowError(t, w)
 				} else {
 					require.NoError(t, retryTestResponse(w, fbproto.Isc_cancelled))
 				}
@@ -540,6 +642,7 @@ func TestBatchExecuteCancellation(t *testing.T) {
 				completion, err := b.Execute(ctx, tx)
 
 				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, 1, strings.Count(err.Error(), context.Canceled.Error()))
 				require.False(t, SafeToRetry(err))
 				require.Equal(t, !explicit, conn.IsClosed(), "an unresolved implicit transaction makes the connection unusable")
 				if explicit {
@@ -557,13 +660,7 @@ func TestBatchExecuteCancellation(t *testing.T) {
 					require.ErrorAs(t, err, &fbErr)
 					require.Contains(t, fbErr.GdsCodes, fbproto.Isc_cancelled)
 				}
-				r := fbproto.NewXDRReader(&transport.written)
-				for _, want := range []int{fbproto.Op_batch_exec, 42, 42} {
-					got, err := r.ReadInt32()
-					require.NoError(t, err)
-					require.Equal(t, want, got)
-				}
-				require.Zero(t, transport.written.Len(), "no rollback is sent with an expired context")
+				requireBatchRequests(t, transport, fbproto.Op_batch_exec, 42, 42)
 				if explicit && !rowError {
 					written := transport.written.Len()
 					require.ErrorContains(t, b.Send(context.Background(), [][]byte{{0, 0, 0, 1}}), "requires Cancel")
@@ -658,19 +755,14 @@ func TestTransactionEndCanceledContextKeepsTransactionOpen(t *testing.T) {
 		{name: "rollback", end: func(ctx context.Context, tx *FBTransaction) error { return tx.Rollback(ctx) }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
+			conn, tx, _ := retryTestTransaction(t)
+			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-
-			conn := &FbConn{
-				status:             connStatusIdle,
-				activeTransactions: make(map[*FBTransaction]struct{}),
-			}
-			tx := &FBTransaction{Connection: conn, Handle: 1}
-			conn.activeTransactions[tx] = struct{}{}
 
 			err := tt.end(ctx, tx)
 
-			require.Error(t, err)
+			require.ErrorIs(t, err, context.Canceled)
+			require.True(t, SafeToRetry(err))
 			require.False(t, tx.Closed)
 			require.Contains(t, conn.activeTransactions, tx)
 			require.False(t, conn.IsClosed())

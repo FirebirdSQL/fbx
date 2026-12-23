@@ -4,13 +4,101 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/stretchr/testify/require"
 )
+
+func TestConnectLookupTimeoutOnFallback(t *testing.T) {
+	config := serviceContextConfig(t, nil)
+	cfg := config.ConnectionConfig
+	cfg.Fallbacks = []*FallbackConfig{{Host: "fallback", Port: cfg.Port}}
+	first := &net.DNSError{Name: cfg.Host, Err: "no such host"}
+	cfg.LookupFunc = func(_ context.Context, host string) ([]string, error) {
+		if host == cfg.Host {
+			return nil, &fbconnError{err: first, safeToRetry: true}
+		}
+		return nil, os.ErrDeadlineExceeded
+	}
+
+	// The first net.Error in the combined error is not a timeout.
+	_, dbErr := ConnectConfig(t.Context(), cfg)
+	_, serviceErr := ConnectServiceConfig(t.Context(), config)
+	for _, err := range []error{dbErr, serviceErr} {
+		require.ErrorIs(t, err, first)
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.True(t, Timeout(err))
+		require.False(t, SafeToRetry(err))
+	}
+}
+
+func TestConnectRetryRequiresAllAttempts(t *testing.T) {
+	unclassified := errors.New("unclassified dial failure")
+	retryable := &fbconnError{msg: "request not sent", safeToRetry: true}
+	for _, tc := range []struct {
+		name          string
+		first, second error
+		retry         bool
+	}{
+		{"unclassified first", unclassified, retryable, false},
+		{"unclassified last", retryable, unclassified, false},
+		{"retry denied", retryable, &fbconnError{msg: "request sent"}, false},
+		{"both safe", retryable, &fbconnError{msg: "also safe", safeToRetry: true}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := serviceContextConfig(t, nil).ConnectionConfig
+			cfg.Fallbacks = []*FallbackConfig{{Host: "fallback", Port: cfg.Port}}
+			attempts := 0
+			cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+				attempts++
+				if attempts == 1 {
+					return nil, tc.first
+				}
+				return nil, tc.second
+			}
+
+			conn, err := ConnectConfig(t.Context(), cfg)
+			require.Nil(t, conn)
+			require.Equal(t, 2, attempts)
+			require.ErrorIs(t, err, tc.first)
+			require.ErrorIs(t, err, tc.second)
+			require.False(t, Timeout(err))
+			require.Equal(t, tc.retry, SafeToRetry(err))
+		})
+	}
+}
+
+func TestConnectCanceledDuringDial(t *testing.T) {
+	config := serviceContextConfig(t, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	dialErr := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	config.ConnectionConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		cancel()
+		return nil, dialErr
+	}
+
+	_, err := ConnectConfig(ctx, config.ConnectionConfig)
+	require.ErrorIs(t, err, dialErr)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, Timeout(err))
+}
+
+func TestServiceContextDialTimeout(t *testing.T) {
+	config := serviceContextConfig(t, nil)
+	config.ConnectionConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		return nil, os.ErrDeadlineExceeded
+	}
+	_, err := ConnectServiceConfig(t.Context(), config)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.True(t, Timeout(err))
+	require.Equal(t, 1, strings.Count(err.Error(), "timeout: "))
+}
 
 func TestServiceContextConnectFailure(t *testing.T) {
 	for _, stage := range []string{"lookup", "dial"} {

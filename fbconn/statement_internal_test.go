@@ -3,6 +3,7 @@ package fbconn
 import (
 	"bytes"
 	"context"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -101,11 +102,15 @@ func BenchmarkEncodeBatchRowPadding(b *testing.B) {
 
 type prepareCleanupTestConn struct {
 	noopConn
-	written  bytes.Buffer
-	writeErr error
+	written       bytes.Buffer
+	writeErr      error
+	cancelOnWrite context.CancelFunc
 }
 
 func (c *prepareCleanupTestConn) Write(p []byte) (int, error) {
+	if c.cancelOnWrite != nil {
+		c.cancelOnWrite()
+	}
 	if c.writeErr != nil {
 		return 0, c.writeErr
 	}
@@ -113,7 +118,10 @@ func (c *prepareCleanupTestConn) Write(p []byte) (int, error) {
 }
 
 func TestPrepareErrorCleanup(t *testing.T) {
-	for _, mode := range []string{"success", "write error", "write timeout", "canceled before free", "allocation error", "closed by error handler"} {
+	for _, mode := range []string{
+		"success", "write error", "write timeout", "canceled before free",
+		"canceled during free", "allocation error", "closed by error handler",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			var responses bytes.Buffer
 			w := fbproto.NewXDRWriter(&responses)
@@ -156,6 +164,9 @@ func TestPrepareErrorCleanup(t *testing.T) {
 					transport.writeErr = os.ErrDeadlineExceeded
 				case "canceled before free":
 					cancel()
+				case "canceled during free":
+					transport.cancelOnWrite = cancel
+					transport.writeErr = net.ErrClosed
 				}
 				return mode != "closed by error handler"
 			}
@@ -189,8 +200,13 @@ func TestPrepareErrorCleanup(t *testing.T) {
 					require.NoError(t, ctx.Err())
 					require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 					require.NotErrorIs(t, err, context.DeadlineExceeded)
+					require.True(t, Timeout(err))
 				case "canceled before free":
 					require.ErrorIs(t, err, context.Canceled)
+				case "canceled during free":
+					require.ErrorIs(t, err, net.ErrClosed)
+					require.ErrorIs(t, err, context.Canceled)
+					require.False(t, Timeout(err))
 				default:
 					require.Same(t, fbErr, err)
 				}

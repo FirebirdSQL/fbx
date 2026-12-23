@@ -13,6 +13,7 @@ import (
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/firebirdsql/fbx/fbproto/vax"
 	"github.com/firebirdsql/fbx/internal/eventctx"
+	"github.com/firebirdsql/fbx/internal/operationerror"
 )
 
 type eventChannel struct {
@@ -54,6 +55,10 @@ func (fbConn *FbConn) ensureEventChannel(ctx context.Context) (*eventChannel, er
 	if err != nil {
 		return nil, err
 	}
+	// Unwatch can close the main connection after the address was received.
+	if fbConn.IsClosed() {
+		return nil, fbConn.closedError()
+	}
 	if existingChannel != nil {
 		return existingChannel, nil
 	}
@@ -66,6 +71,7 @@ func (fbConn *FbConn) ensureEventChannel(ctx context.Context) (*eventChannel, er
 	// After advertising the address, the server waits for this connection.
 	dialCtx, cancel := eventctx.ForResponse(ctx)
 	auxConn, err := fbConn.config.DialFunc(dialCtx, network, address)
+	err = networkContextError(dialCtx, err)
 	cancel()
 	if err != nil {
 		fbConn.abortAuxEventConnection()
@@ -102,14 +108,14 @@ func (fbConn *FbConn) requestAuxEventAddress(ctx context.Context) (*eventChannel
 	if err := fbConn.withWriteLockAndFlush(func() error {
 		return fbConn.client.WriteMessage(&fbproto.OpConnectRequest{})
 	}); err != nil {
+		err = networkContextError(ctx, err)
 		fbConn.asyncClose()
-		return nil, "", 0, err
+		return nil, "", 0, operationerror.WithRetry(err, false)
 	}
 
 	msg, err := fbConn.receiveMessage()
 	if err != nil {
-		fbConn.asyncCloseAfterRead(ctx, err)
-		return nil, "", 0, normalizeTimeoutError(ctx, err)
+		return nil, "", 0, fbConn.asyncCloseAfterRead(ctx, err)
 	}
 
 	switch m := msg.(type) {
