@@ -56,7 +56,6 @@ import (
 	"io"
 	"math/big"
 
-	"modernc.org/mathutil"
 )
 
 type srpEngine struct {
@@ -282,15 +281,9 @@ func (e *srpEngine) Verifier(user, password string, salt []byte) *big.Int {
 // All big.Int are written as raw big-endian bytes (no PAD) except A is already
 // assumed to be computed with the same N; the server-side matches this format.
 func (e *srpEngine) ClientProof(user string, salt []byte, A, B *big.Int, K []byte) []byte {
-	n1 := srpBytesToBigInt(srpBigIntToSha1(e.prime))
-	n2 := srpBytesToBigInt(srpBigIntToSha1(e.generator))
-	n3 := mathutil.ModPowBigInt(n1, n2, e.prime)
-	n4 := srpStringHash(user)
-
 	digest := e.variant.hashFunc()
-	toBytes := func(b *big.Int) []byte { return b.Bytes() }
-	digest.Write(toBytes(n3))
-	digest.Write(toBytes(n4))
+	digest.Write(srpClientProofGroupTermBytes)
+	digest.Write(srpSha1StringAsFieldBytes(user))
 	digest.Write(salt)
 	digest.Write(A.Bytes())
 	digest.Write(B.Bytes())

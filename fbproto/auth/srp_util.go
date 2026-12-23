@@ -7,6 +7,29 @@ import (
 
 const srpKeySize = 128
 
+// srpClientProofGroupTermBytes is H(N)^H(g) mod N for the fixed Firebird SRP group.
+var srpClientProofGroupTermBytes = func() []byte {
+	hashPrime := srpBytesToBigInt(srpBigIntToSha1(srpPrime))
+	hashGenerator := srpBytesToBigInt(srpBigIntToSha1(srpGenerator))
+	return new(big.Int).Exp(hashPrime, hashGenerator, srpPrime).Bytes()
+}()
+
+func srpSha1StringAsFieldBytes(s string) []byte {
+	sum := sha1.Sum([]byte(s))
+	return srpDigestAsFieldBytes(sum[:])
+}
+
+func srpDigestAsFieldBytes(digest []byte) []byte {
+	i := 0
+	for i < len(digest) && digest[i] == 0 {
+		i++
+	}
+	if i == len(digest) {
+		return []byte{}
+	}
+	return digest[i:]
+}
+
 func srpPad(v *big.Int) []byte {
 	buf := make([]byte, srpKeySize)
 	var m big.Int
@@ -29,33 +52,23 @@ func srpPad(v *big.Int) []byte {
 }
 
 func srpBytesToBigInt(v []byte) *big.Int {
-	m := new(big.Int).SetInt64(256)
-	a := new(big.Int)
-	r := new(big.Int)
-	for _, b := range v {
-		r = r.Mul(r, m)
-		r = r.Add(r, a.SetInt64(int64(b)))
-	}
-	return r
+	return new(big.Int).SetBytes(v)
 }
 
 func srpBigIntToSha1(n *big.Int) []byte {
-	h := sha1.New()
-	h.Write(n.Bytes())
-	return h.Sum(nil)
+	sum := sha1.Sum(n.Bytes())
+	return sum[:]
 }
 
 func srpStringHash(s string) *big.Int {
-	h := sha1.New()
-	h.Write([]byte(s))
-	return srpBytesToBigInt(h.Sum(nil))
+	sum := sha1.Sum([]byte(s))
+	return new(big.Int).SetBytes(sum[:])
 }
 
 func srpUserHash(salt []byte, user, password string) *big.Int {
-	h1 := sha1.New()
-	h1.Write([]byte(user + ":" + password))
-	h2 := sha1.New()
-	h2.Write(salt)
-	h2.Write(h1.Sum(nil))
-	return srpBytesToBigInt(h2.Sum(nil))
+	inner := sha1.Sum([]byte(user + ":" + password))
+	h := sha1.New()
+	h.Write(salt)
+	h.Write(inner[:])
+	return new(big.Int).SetBytes(h.Sum(nil))
 }

@@ -74,6 +74,43 @@ func TestGetClientProofForVariantErrors(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestSrpDigestAsFieldBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		digest []byte
+	}{
+		{name: "nil", digest: nil},
+		{name: "empty", digest: []byte{}},
+		{name: "all_zeros", digest: []byte{0, 0, 0}},
+		{name: "leading_zeros", digest: []byte{0, 0, 0x01, 0x02}},
+		{name: "no_strip", digest: []byte{0xAB, 0xCD}},
+		{name: "single_zero", digest: []byte{0}},
+		{name: "single_nonzero", digest: []byte{0x05}},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			want := new(big.Int).SetBytes(tc.digest).Bytes()
+			require.Equal(t, want, srpDigestAsFieldBytes(tc.digest))
+		})
+	}
+}
+
+func TestSrpSha1StringAsFieldBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		s    string
+	}{
+		{name: "empty", s: ""},
+		{name: "sysdba", s: "SYSDBA"},
+		{name: "unicode", s: "café"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, srpStringHash(tc.s).Bytes(), srpSha1StringAsFieldBytes(tc.s))
+		})
+	}
+}
+
 func TestGenerateSaltLength(t *testing.T) {
 	salt, err := generateSalt()
 	require.NoError(t, err)
@@ -106,7 +143,7 @@ func manualServerProof(engine *srpEngine, A *big.Int, M, K []byte) []byte {
 	return digest.Sum(nil)
 }
 
-func mustDecodeHex(t *testing.T, s string) []byte {
+func mustDecodeHex(t testing.TB, s string) []byte {
 	b, err := hex.DecodeString(s)
 	if err != nil {
 		t.Fatalf("invalid hex %q: %v", s, err)
