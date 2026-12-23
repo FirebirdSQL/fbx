@@ -1369,12 +1369,15 @@ func (fbConn *FbConn) DropDatabase(ctx context.Context) (err error) {
 		defer fbConn.contextWatcher.Unwatch()
 	}
 
-	dropStarted := false
 	defer func() {
-		if !dropStarted {
+		fbConn.statusMu.Lock()
+		if fbConn.status == connStatusClosed {
+			// Another path, such as a failed cancel write, owns cleanup.
+			fbConn.statusMu.Unlock()
 			return
 		}
 		fbConn.status = connStatusClosed
+		fbConn.statusMu.Unlock()
 		fbConn.clearAllInlineBlobCache()
 		compressionErr := fbConn.withWriteLock(func() error {
 			return fbConn.client.CloseCompression()
@@ -1385,7 +1388,6 @@ func (fbConn *FbConn) DropDatabase(ctx context.Context) (err error) {
 		err = errors.Join(err, closeErr, compressionErr)
 	}()
 
-	dropStarted = true
 	if err = fbConn.withWriteLockAndFlush(func() error {
 		return fbConn.client.WriteMessage(&fbproto.OpDropDatabase{})
 	}); err != nil {
@@ -3509,6 +3511,7 @@ type CancelRequestContextWatcherHandler struct {
 
 	connectDeadline                *DeadlineContextWatcherHandler
 	cancelFinishedChan             chan struct{}
+	closeOnUnwatch                 bool // read after cancelFinishedChan is closed
 	handleUnwatchAfterCancelCalled func()
 	requestCancelEnabled           atomic.Bool
 	pendingCancelReset             atomic.Bool
@@ -3559,6 +3562,7 @@ func (h *CancelRequestContextWatcherHandler) HandleCancel(ctx context.Context) {
 		return
 	}
 	h.cancelFinishedChan = make(chan struct{})
+	h.closeOnUnwatch = false
 	h.handleUnwatchAfterCancelCalled = func() {}
 
 	now := time.Now()
@@ -3594,7 +3598,6 @@ func (h *CancelRequestContextWatcherHandler) HandleCancel(ctx context.Context) {
 			}
 		}
 
-		cancelRequestParentCtx := context.Background()
 		if h.CancelRequestDelay == 0 {
 			// If a write is currently in progress, wait briefly for it to finish.
 			// This avoids racing a concurrent write+flush path while preserving a
@@ -3607,16 +3610,18 @@ func (h *CancelRequestContextWatcherHandler) HandleCancel(ctx context.Context) {
 			}
 		}
 
-		cancelRequestCtx, cancel := context.WithDeadline(cancelRequestParentCtx, deadline)
+		cancelRequestCtx, cancel := context.WithDeadline(context.Background(), deadline)
 		defer cancel()
+		if cancelRequestCtx.Err() != nil {
+			return
+		}
 		if err := h.sendCancelRequest(cancelRequestCtx); err != nil {
-			// Ignore timeout/cancel outcomes for cancel request itself; they only
-			// mean that the deadline fallback should win.
-			var netErr net.Error
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			// A timeout can leave a partial op_cancel on the request socket.
+			// Let the request observe its own deadline before closing the socket.
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isNetworkTimeout(err) {
+				h.closeOnUnwatch = true
 				return
 			}
-			// A failed cancel request can leave the connection state ambiguous, so prevent further reuse.
 			h.Conn.asyncClose()
 		}
 	}()
@@ -3666,7 +3671,9 @@ func (h *CancelRequestContextWatcherHandler) HandleUnwatchAfterCancel() {
 	h.handleUnwatchAfterCancelCalled()
 	<-h.cancelFinishedChan
 
-	if h.requestCancelEnabled.Load() && !h.Conn.IsClosed() {
+	if h.closeOnUnwatch {
+		h.Conn.asyncClose()
+	} else if h.requestCancelEnabled.Load() && !h.Conn.IsClosed() {
 		h.pendingCancelReset.Store(true)
 	}
 

@@ -11,8 +11,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/firebirdsql/fbx/fbconn/ctxwatch"
 	"github.com/firebirdsql/fbx/fbconn/internal/bgreader"
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/stretchr/testify/require"
@@ -131,23 +133,87 @@ func TestCancelRequestContextWatcherHandlerWatchEnableErrorClosesConnAndPrevents
 	require.Error(t, fbConn.lock())
 }
 
-func TestCancelRequestContextWatcherHandlerHandleCancelTimeoutDoesNotCloseConn(t *testing.T) {
-	h, fbConn := newWatcherHandlerForWindowTests()
-	h.CancelRequestDelay = 0
-	h.DeadlineDelay = 50 * time.Millisecond
+func TestCancelRequestSkipsExpiredSend(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, conn := newWatcherHandlerForWindowTests()
+		h.DeadlineDelay = time.Second
+		h.CancelRequestDelay = 2 * time.Second
+		h.sendCancelOperationFunc = func(context.Context, int) error {
+			t.Error("attempted op_cancel after its deadline")
+			return context.DeadlineExceeded
+		}
 
-	var calls atomic.Int32
-	h.sendCancelOperationFunc = func(_ context.Context, kind int) error {
-		require.Equal(t, fbproto.Fb_cancel_raise, kind)
-		calls.Add(1)
-		return context.DeadlineExceeded
+		h.HandleCancel(t.Context())
+		<-h.cancelFinishedChan
+		h.HandleUnwatchAfterCancel()
+		require.False(t, conn.IsClosed())
+	})
+}
+
+func TestCancelRequestPartialWrite(t *testing.T) {
+	for _, op := range []string{"Ping", "Ping without reply", "Commit", "DropDatabase"} {
+		t.Run(op, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				conn, tx, server := retryTestTransaction(t)
+				h := &CancelRequestContextWatcherHandler{Conn: conn, DeadlineDelay: time.Second}
+				conn.contextHandler = h
+				conn.contextWatcher = ctxwatch.NewContextWatcher(h)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var run func(context.Context) error
+				want := []int{fbproto.Op_cancel, fbproto.Fb_cancel_enable}
+				switch op {
+				case "Ping", "Ping without reply":
+					run = conn.Ping
+					want = append(want, fbproto.Op_ping)
+				case "Commit":
+					run = tx.Commit
+					want = append(want, fbproto.Op_commit, tx.Handle)
+				case "DropDatabase":
+					run = conn.DropDatabase
+					want = append(want, fbproto.Op_drop_database, 0)
+				}
+				done := make(chan error, 1)
+				go func() { done <- run(ctx) }()
+				r := fbproto.NewXDRReader(server)
+				for _, code := range want {
+					got, err := r.ReadInt32()
+					require.NoError(t, err)
+					require.Equal(t, code, got)
+				}
+				cancel()
+				// Accept only the opcode. The cancel kind is still blocked in Flush.
+				got, err := r.ReadInt32()
+				require.NoError(t, err)
+				require.Equal(t, fbproto.Op_cancel, got)
+				if op == "Ping without reply" {
+					// The write fails before the request's read deadline.
+					require.NoError(t, conn.conn.SetWriteDeadline(time.Now()))
+				} else {
+					require.NoError(t, writeProbeResponse(fbproto.NewXDRWriter(server), 0))
+					if op == "DropDatabase" {
+						// Race transport cleanup with the failed cancel write.
+						require.NoError(t, server.Close())
+					}
+				}
+
+				err = <-done
+				switch op {
+				case "Ping":
+					require.ErrorIs(t, err, ErrConnClosed)
+					require.False(t, SafeToRetry(err))
+				case "Ping without reply":
+					require.ErrorIs(t, err, context.Canceled)
+					require.False(t, Timeout(err))
+				default:
+					require.NoError(t, err, "preserve the confirmed result")
+				}
+				require.True(t, conn.IsClosed())
+				require.False(t, h.pendingCancelReset.Load())
+				require.ErrorIs(t, conn.Ping(context.Background()), ErrConnClosed)
+			})
+		})
 	}
-
-	h.HandleCancel(context.Background())
-	h.HandleUnwatchAfterCancel()
-
-	require.EqualValues(t, 1, calls.Load())
-	require.False(t, fbConn.IsClosed())
 }
 
 func TestCancelRequestContextWatcherHandlerDoesNotCancelBufferedExecute(t *testing.T) {
