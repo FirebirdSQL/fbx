@@ -29,9 +29,8 @@ func (c *Conn) execBatchRows(ctx context.Context, tx *dbTx, sql string, mode Que
 	}
 	b := PreparedBatch{conn: c, tx: tx, batchCfg: defaultPreparedBatchConfig()}
 	var temporary bool
-	// database/sql calls Conn.Exec even inside sql.Tx. Never finish that
-	// transaction, or an implicit transaction managed with Autocommit disabled.
-	releaseInternalTx := tx == nil && c.config.Autocommit && !c.fbConn.ActiveExplicitTx()
+	// A prior Prepare can leave an implicit transaction bound to the connection.
+	mayStartImplicitTx := tx == nil && c.config.Autocommit && !c.fbConn.ActiveBoundTx()
 	defer func() {
 		cleanupErr := b.releaseWireResources(ctx)
 		if cleanupErr == nil && temporary {
@@ -39,10 +38,12 @@ func (c *Conn) execBatchRows(ctx context.Context, tx *dbTx, sql string, mode Que
 		}
 		// Prepare may have started a transaction even if encoding failed or
 		// the batch was empty. Execute already finishes it on its normal path.
-		if releaseInternalTx && !c.IsClosed() {
-			rbErr := c.Rollback(ctx)
-			if rbErr != nil && !errors.Is(rbErr, fbconn.ErrTransactionClosed) {
-				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("rollback internal tx: %w", rbErr))
+		if mayStartImplicitTx {
+			if err != nil {
+				err = c.fbConn.RollbackAutocommitTx(ctx, err)
+			} else {
+				// A rollback failure alone cannot authorize repeating the batch.
+				cleanupErr = c.fbConn.RollbackAutocommitTx(ctx, cleanupErr)
 			}
 		}
 		err = c.finishExecCleanup(ctx, err, cleanupErr)
@@ -65,7 +66,7 @@ func (c *Conn) execBatchRows(ctx context.Context, tx *dbTx, sql string, mode Que
 			return status, err
 		}
 		if err := b.Add(row...); err != nil {
-			return status, fmt.Errorf("batch row %d: %w", i, err)
+			return status, fmt.Errorf("batch row %d: %w", i, operationerror.WithContext(err, ctx.Err()))
 		}
 	}
 	result, err := b.Exec(ctx)

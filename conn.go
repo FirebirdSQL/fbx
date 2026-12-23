@@ -857,6 +857,9 @@ func (c *Conn) getCachedStatement(ctx context.Context, tx *dbTx, sql string) (*f
 func (c *Conn) execPrepared(ctx context.Context, tx *dbTx, st *fbconn.Statement, arguments []any) (fbconn.QueryStatus, error) {
 	err := c.eqb.Build(ctx, c, tx, c.typeMap, st.Description, arguments)
 	if err != nil {
+		if !c.IsClosed() {
+			err = operationerror.WithContext(err, ctx.Err())
+		}
 		return fbconn.QueryStatus{}, err
 	}
 

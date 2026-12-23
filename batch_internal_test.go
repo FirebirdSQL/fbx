@@ -141,6 +141,39 @@ func TestExecBatchRowsCanceledAfterPrepare(t *testing.T) {
 	}
 }
 
+func TestExecPreparedValuerCancelsRequest(t *testing.T) {
+	ctx := t.Context()
+	cfg := mustParseConfig(t, os.Getenv("FBX_TEST_DATABASE"))
+	cfg.Autocommit = true
+	conn := mustConnect(t, cfg)
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	skipIfBatchUnsupported(ctx, t, conn)
+	table := createBatchInsertTestTable(t, conn)
+	_, err := conn.Prepare(ctx, "ins", "insert into "+table+" values (?)")
+	require.NoError(t, err)
+
+	for _, mode := range []string{"Exec", "BatchRows"} {
+		t.Run(mode, func(t *testing.T) {
+			request, cancel := context.WithCancel(ctx)
+			defer cancel()
+			sourceErr := errors.New("cannot encode parameter")
+			var arg any = failingValuer{err: sourceErr, cancel: cancel}
+			if mode == "BatchRows" {
+				arg = BatchRows{{arg}}
+			}
+			_, err := conn.Exec(request, "ins", arg)
+			require.ErrorIs(t, err, sourceErr)
+			require.ErrorIs(t, err, context.Canceled)
+			require.False(t, fbconn.Timeout(err))
+			require.False(t, fbconn.SafeToRetry(err))
+			require.False(t, conn.IsClosed())
+			require.True(t, conn.FbConn().ActiveBoundTx(), "Prepare owns the transaction")
+		})
+	}
+	require.NoError(t, conn.Rollback(ctx))
+	require.NoError(t, conn.Deallocate(ctx, "ins"))
+}
+
 type batchReleaseReader struct {
 	io.Reader
 	cancelOnReply context.CancelFunc

@@ -365,7 +365,7 @@ func (b *Batch) Execute(ctx context.Context, tx *FBTransaction) (*BatchCompletio
 		return nil, err
 	}
 
-	execTx, err := b.resolveTx(ctx, tx)
+	execTx, startedTx, err := b.resolveTx(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -395,7 +395,7 @@ func (b *Batch) Execute(ctx context.Context, tx *FBTransaction) (*BatchCompletio
 		err = operationerror.Join(errBatchExecutionFailed, normalizeTimeoutError(ctx, ctx.Err()))
 	}
 	if err != nil || completion.HasErrors() {
-		resultErr := b.st.conn.rollbackInternalTx(ctx, execTx, err, "rollback internal tx")
+		resultErr := b.st.conn.rollbackAfterOperationError(ctx, execTx, startedTx, err)
 		// Row errors live in the completion. Report them in the error chain
 		// only when rollback also failed.
 		if err == nil && resultErr != nil {
@@ -553,24 +553,23 @@ func (b *Batch) receiveCompletion(ctx context.Context) (*BatchCompletion, error)
 	}
 }
 
-func (b *Batch) resolveTx(ctx context.Context, tx *FBTransaction) (*FBTransaction, error) {
+func (b *Batch) resolveTx(ctx context.Context, tx *FBTransaction) (*FBTransaction, bool, error) {
 	if tx != nil {
 		if tx.Connection != b.st.conn {
-			return nil, fmt.Errorf("batch transaction belongs to another connection")
+			return nil, false, fmt.Errorf("batch transaction belongs to another connection")
 		}
 		if tx.Closed {
-			return nil, ErrTransactionClosed
+			return nil, false, ErrTransactionClosed
 		}
-		return tx, nil
+		return tx, false, nil
 	}
 	if b.st.transaction != nil {
 		if b.st.transaction.Closed {
-			return nil, ErrTransactionClosed
+			return nil, false, ErrTransactionClosed
 		}
-		return b.st.transaction, nil
+		return b.st.transaction, false, nil
 	}
-	tx, _, err := b.st.conn.ensureInternalTransaction(ctx, nil, false)
-	return tx, err
+	return b.st.conn.ensureInternalTransaction(ctx, nil, false)
 }
 
 func (b *Batch) convertCompletion(c *fbproto.OpBatchCompletion) *BatchCompletion {

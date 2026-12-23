@@ -217,7 +217,7 @@ func TestExecCanceledAfterTransactionStart(t *testing.T) {
 	var begin bytes.Buffer
 	require.NoError(t, (&fbproto.OpTransaction{}).Write(fbproto.NewXDRWriter(&begin)))
 	for _, mode := range []string{"new_autocommit", "previous_tx_closed", "existing_implicit", "explicit", "autocommit_off"} {
-		for _, method := range []string{"ExecImmediate", "ExecParams", "Prepare", "Statement.Exec", "PrepareBatchStatement", "OpenBlob", "CreateBlob"} {
+		for _, method := range []string{"ExecImmediate", "ExecParams", "Prepare", "Statement.Exec", "PrepareBatchStatement", "Batch.Execute", "OpenBlob", "CreateBlob"} {
 			t.Run(mode+"/"+method, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
@@ -255,6 +255,13 @@ func TestExecCanceledAfterTransactionStart(t *testing.T) {
 					require.Nil(t, st)
 				case "PrepareBatchStatement":
 					_, err = conn.PrepareBatchStatement(ctx, sql)
+				case "Batch.Execute":
+					b := &Batch{st: &Statement{conn: conn}, state: batchStateCreated, bufferState: batchBufferPending}
+					var completion *BatchCompletion
+					completion, err = b.Execute(ctx, nil)
+					require.Nil(t, completion)
+					require.True(t, b.HasPending())
+					require.False(t, b.NeedsReset())
 				case "OpenBlob":
 					_, err = conn.OpenBlob(ctx, nil, 1, nil, false)
 				case "CreateBlob":
