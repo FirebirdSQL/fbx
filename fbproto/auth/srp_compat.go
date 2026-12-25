@@ -80,6 +80,9 @@ func getClientProofForVariant(name, user, password string, salt []byte, A, B, a 
 	return M, K, nil
 }
 
+// SrpAuthPlugin implements one SRP authentication variant.
+// Client keys are not generated in the constructor. They are created on first
+// use by InitialClientData or HandleServerData.
 type SrpAuthPlugin struct {
 	variant      string
 	engine       *srpEngine
@@ -129,6 +132,7 @@ func NewSrp512AuthPlugin() *SrpAuthPlugin {
 	return plg
 }
 
+// newSrpAuthPlugin creates an SRP plugin without generating client keys.
 func newSrpAuthPlugin(name string) (*SrpAuthPlugin, error) {
 	engine, err := newSRPEngine(name)
 	if err != nil {
@@ -141,16 +145,17 @@ func newSrpAuthPlugin(name string) (*SrpAuthPlugin, error) {
 	}, nil
 }
 
-func (p *SrpAuthPlugin) ensureClientKeys() {
+func (p *SrpAuthPlugin) ensureClientKeys() error {
 	if p.ClientPublic != nil && p.ClientSecret != nil {
-		return
+		return nil
 	}
 	public, private, err := p.engine.GenerateClientValues(nil)
 	if err != nil {
-		panic(err)
+		return err
 	}
 	p.ClientPublic = public
 	p.ClientSecret = private
+	return nil
 }
 
 func (p *SrpAuthPlugin) Name() string {
@@ -162,12 +167,16 @@ func (p *SrpAuthPlugin) Advertise() []string {
 }
 
 func (p *SrpAuthPlugin) InitialClientData() []byte {
-	p.ensureClientKeys()
+	if err := p.ensureClientKeys(); err != nil {
+		panic(err)
+	}
 	return []byte(hex.EncodeToString(srpPad(p.ClientPublic)))
 }
 
 func (p *SrpAuthPlugin) HandleServerData(user string, password string, pluginName string, data []byte) (*AuthPluginStep, error) {
-	p.ensureClientKeys()
+	if err := p.ensureClientKeys(); err != nil {
+		return nil, err
+	}
 	if len(data) == 0 {
 		p.lastProof = nil
 		p.lastSession = nil
