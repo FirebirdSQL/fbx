@@ -19,7 +19,12 @@ func TestSrpAuthPluginsClientDataMatchesPad(t *testing.T) {
 	for _, ctor := range constructors {
 		p := ctor()
 		require.NotNil(t, p)
-		require.Equal(t, []byte(hex.EncodeToString(srpPad(p.ClientPublic))), p.InitialClientData())
+		require.Nil(t, p.ClientPublic)
+		require.Nil(t, p.ClientSecret)
+		initial := p.InitialClientData()
+		require.NotNil(t, p.ClientPublic)
+		require.NotNil(t, p.ClientSecret)
+		require.Equal(t, []byte(hex.EncodeToString(srpPad(p.ClientPublic))), initial)
 		require.NotEmpty(t, p.Name())
 	}
 }
