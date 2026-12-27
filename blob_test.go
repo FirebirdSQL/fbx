@@ -560,6 +560,46 @@ func TestBlobExecNilReaderValuerKinds(t *testing.T) {
 	})
 }
 
+func TestBlobEmptyNonNullScanBytes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	runWithBlobStreamModes(ctx, t, nil, func(ctx context.Context, t testing.TB, conn *fbx.Conn) {
+		var got []byte
+		err := conn.QueryRow(ctx, "select cast('' as blob sub_type binary) from rdb$database").Scan(&got)
+		require.NoError(t, err)
+		require.Equal(t, []byte{}, got)
+	})
+}
+
+func BenchmarkBlobScanGetBytes(b *testing.B) {
+	if os.Getenv("FBX_TEST_DATABASE") == "" {
+		b.Skip("FBX_TEST_DATABASE is not set")
+	}
+	ctx := b.Context()
+	ctr := defaultConnTestRunner
+	ctr.RunTest(ctx, b, func(ctx context.Context, tb testing.TB, conn *fbx.Conn) {
+		tb.Helper()
+		table := createBlobTestTable(ctx, tb, conn)
+		payload := makeBlobData(1024 * 1024)
+		_, err := conn.Exec(ctx, fmt.Sprintf("insert into %s (id, bin_blob) values (?, ?)", table), 1, payload)
+		require.NoError(tb, err)
+		query := fmt.Sprintf("select bin_blob from %s where id = 1", table)
+
+		b.ReportAllocs()
+		b.SetBytes(int64(len(payload)))
+		for b.Loop() {
+			var got []byte
+			if err := conn.QueryRow(ctx, query).Scan(&got); err != nil {
+				b.Fatal(err)
+			}
+			if len(got) != len(payload) {
+				b.Fatalf("got len %d want %d", len(got), len(payload))
+			}
+		}
+	})
+}
+
 func runWithBlobStreamModes(
 	ctx context.Context,
 	t *testing.T,

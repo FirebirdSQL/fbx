@@ -341,11 +341,21 @@ func (b *blob) GetBytes(ctx context.Context) (data []byte, err error) {
 		}
 	}()
 
-	var buf bytes.Buffer
-	if length, err := b.Length(ctx); err == nil && length > 0 && length < int64(int(^uint(0)>>1)) {
-		buf.Grow(int(length))
+	maxLen := int64(int(^uint(0) >> 1))
+	length, lenErr := b.Length(ctx)
+	if lenErr == nil && length >= 0 && length <= maxLen {
+		if length == 0 {
+			return []byte{}, nil
+		}
+		dst := make([]byte, int(length))
+		if _, err = io.ReadFull(reader, dst); err != nil {
+			return nil, err
+		}
+		return dst, nil
 	}
-	if _, err := io.Copy(&buf, reader); err != nil {
+
+	var buf bytes.Buffer
+	if _, err = io.Copy(&buf, reader); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
@@ -357,7 +367,11 @@ func (b *blob) GetString(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if b.config.subType == fbproto.BLOB_SUB_TYPE_TEXT && b.config.encoding != nil {
-		return b.config.encoding.Decoder.String(string(data))
+		decoded, err := b.config.encoding.Decoder.Bytes(data)
+		if err != nil {
+			return "", err
+		}
+		return string(decoded), nil
 	}
 	return string(data), nil
 }
