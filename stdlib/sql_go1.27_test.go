@@ -80,6 +80,10 @@ func TestScanBlobIntoByteSlice(t *testing.T) {
 		err := db.QueryRow("select cast(x'0001ff' as blob sub_type binary) from rdb$database").Scan(&actual)
 		require.NoError(t, err)
 		require.Equal(t, []byte{0, 1, 255}, actual)
+
+		err = db.QueryRow("select cast('' as blob sub_type binary) from rdb$database").Scan(&actual)
+		require.NoError(t, err)
+		require.Equal(t, []byte{}, actual)
 	})
 }
 

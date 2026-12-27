@@ -24,6 +24,7 @@ type Blob struct {
 
 type blobMemoryReader struct {
 	*bytes.Reader
+	data []byte
 }
 
 func (*blobMemoryReader) Close() error {
@@ -31,8 +32,14 @@ func (*blobMemoryReader) Close() error {
 }
 
 func buildBlobValue(data []byte, fd *fbconn.FieldDescription) (Blob, error) {
+	if data == nil {
+		data = []byte{}
+	}
 	blob := Blob{
-		rc:      &blobMemoryReader{Reader: bytes.NewReader(data)},
+		rc: &blobMemoryReader{
+			Reader: bytes.NewReader(data),
+			data:   data,
+		},
 		SubType: fd.Subtype,
 	}
 	if fd.Subtype == fbproto.BLOB_SUB_TYPE_TEXT {
@@ -79,6 +86,11 @@ func (b Blob) Close() error {
 func (b Blob) Bytes() ([]byte, error) {
 	if b.rc == nil {
 		return nil, nil
+	}
+	if mr, ok := b.rc.(*blobMemoryReader); ok && mr.Size() == int64(mr.Len()) {
+		closeErr := b.rc.Close()
+		_, _ = mr.Seek(0, io.SeekEnd)
+		return mr.data, closeErr
 	}
 	data, err := io.ReadAll(b.rc)
 	closeErr := b.rc.Close()
@@ -137,7 +149,11 @@ func (b *Blob) Scan(src any) error {
 		*b = Blob{rc: v}
 		return nil
 	case []byte:
-		*b = Blob{rc: io.NopCloser(bytes.NewReader(v))}
+		copied := bytes.Clone(v)
+		*b = Blob{rc: &blobMemoryReader{
+			Reader: bytes.NewReader(copied),
+			data:   copied,
+		}}
 		return nil
 	case string:
 		*b = Blob{rc: io.NopCloser(strings.NewReader(v))}
