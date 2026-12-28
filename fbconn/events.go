@@ -98,14 +98,9 @@ func (fbConn *FbConn) QueueEvent(ctx context.Context, handle *EventHandle) error
 		EventItems:     handle.toEventBlock(),
 		EventID:        eventID,
 	}
-	if err := fbConn.client.WriteMessage(msg); err != nil {
-		fbConn.unregisterEventHandle(eventID)
-		handle.clearLocalID()
-		fbConn.asyncClose()
-		return err
-	}
-
-	if err := fbConn.flushWithPotentialWriteReadDeadlock(); err != nil {
+	if err := fbConn.withWriteLockAndFlush(func() error {
+		return fbConn.client.WriteMessage(msg)
+	}); err != nil {
 		fbConn.unregisterEventHandle(eventID)
 		handle.clearLocalID()
 		fbConn.asyncClose()
@@ -181,12 +176,9 @@ func (fbConn *FbConn) CancelEvent(ctx context.Context, handle *EventHandle) erro
 		DatabaseHandle: 0,
 		EventID:        eventID,
 	}
-	if err := fbConn.client.WriteMessage(msg); err != nil {
-		fbConn.asyncClose()
-		return err
-	}
-
-	if err := fbConn.flushWithPotentialWriteReadDeadlock(); err != nil {
+	if err := fbConn.withWriteLockAndFlush(func() error {
+		return fbConn.client.WriteMessage(msg)
+	}); err != nil {
 		fbConn.asyncClose()
 		return err
 	}

@@ -487,12 +487,11 @@ func (fbConn *FbConn) enableWireCrypt(sessionKey []byte) (*wirecrypt.InitResult,
 		return nil, err
 	}
 
-	if err := fbConn.client.WriteMessage(&fbproto.OpCrypt{Plugin: initInfo.Identifier.Plugin, Encoding: fbConn.Encoding}); err != nil {
-		return nil, err
-	}
 	// op_crypt itself must use the current (compressed, but not encrypted) transport.
 	// Flush it all the way to the socket before installing the cipher below zlib.
-	if err := fbConn.flushWithPotentialWriteReadDeadlock(); err != nil {
+	if err := fbConn.withWriteLockAndFlush(func() error {
+		return fbConn.client.WriteMessage(&fbproto.OpCrypt{Plugin: initInfo.Identifier.Plugin, Encoding: fbConn.Encoding})
+	}); err != nil {
 		return nil, err
 	}
 	codec, err := wirecrypt.NewSymmetricCodec(initInfo.Identifier.Plugin, sessionKey, initInfo.Nonce)
@@ -546,7 +545,9 @@ func (fbConn *FbConn) sendContAuth(authData []byte, pluginName string, pluginLis
 		PluginList: pluginList,
 		Keys:       keys,
 	}
-	return fbConn.client.WriteMessage(msg)
+	return fbConn.withWriteLockAndFlush(func() error {
+		return fbConn.client.WriteMessage(msg)
+	})
 }
 
 // buildConnectOneConfigs resolves hostnames and builds a list of connectOneConfigs to try connecting to. It returns a
@@ -785,7 +786,9 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 		opConnect.Operation = fbproto.Op_create
 	}
 
-	if err = fbConn.client.WriteMessage(&opConnect); err != nil {
+	if err = fbConn.withWriteLockAndFlush(func() error {
+		return fbConn.client.WriteMessage(&opConnect)
+	}); err != nil {
 		_ = fbConn.conn.Close()
 		return nil, newPerDialConnectError("failed to send opConnect", err)
 	}
@@ -2327,12 +2330,9 @@ func (fbConn *FbConn) getArray(ctx context.Context, tx *FBTransaction, arrayId i
 		SliceDescriptor:   sdl,
 	}
 
-	if err := fbConn.client.WriteMessage(&opGetSlice); err != nil {
-		fbConn.asyncClose()
-		return nil, err
-	}
-
-	if err := fbConn.flushWithPotentialWriteReadDeadlock(); err != nil {
+	if err := fbConn.withWriteLockAndFlush(func() error {
+		return fbConn.client.WriteMessage(&opGetSlice)
+	}); err != nil {
 		fbConn.asyncClose()
 		return nil, err
 	}
@@ -2372,12 +2372,9 @@ func (fbConn *FbConn) putArray(ctx context.Context, tx *FBTransaction, array []b
 		Slice:             array,
 	}
 
-	if err := fbConn.client.WriteMessage(&opPutSlice); err != nil {
-		fbConn.asyncClose()
-		return nil, err
-	}
-
-	if err := fbConn.flushWithPotentialWriteReadDeadlock(); err != nil {
+	if err := fbConn.withWriteLockAndFlush(func() error {
+		return fbConn.client.WriteMessage(&opPutSlice)
+	}); err != nil {
 		fbConn.asyncClose()
 		return nil, err
 	}
