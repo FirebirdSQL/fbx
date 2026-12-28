@@ -40,6 +40,7 @@
 // queries are discarded rather than returned to the pool. An error is converted
 // to [driver.ErrBadConn] only when the complete query is safe to retry. A lost
 // commit response or cleanup error after execution does not authorize retry.
+// ExecContext preserves a request cancellation error when SQL has not been sent.
 //
 //	connConfig, err := fbx.ParseConfig(os.Getenv("DATABASE_URL"))
 //	if err != nil {
@@ -602,11 +603,13 @@ func (c *Conn) ExecContext(ctx context.Context, query string, argsV []driver.Nam
 	convertNamedArguments(args, argsV)
 
 	commandTag, err := c.conn.Exec(ctx, query, args...)
-	// database/sql may safely retry only when no query bytes reached the server.
-	if err != nil {
-		if fbconn.SafeToRetry(err) {
-			return nil, driver.ErrBadConn
+	if err != nil && fbconn.SafeToRetry(err) {
+		// database/sql may retry ErrBadConn or close a pinned sql.Conn.
+		// Preserve the request's cancellation and let IsValid handle pool reuse.
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+			return nil, err
 		}
+		return nil, driver.ErrBadConn
 	}
 	return driver.RowsAffected(commandTag.RowsAffected()), err
 }

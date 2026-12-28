@@ -263,7 +263,7 @@ func (b *Batch) Info(ctx context.Context) (BatchInfo, error) {
 		var data []byte
 		// Capture the complete response before parsing; a truncated payload is an error,
 		// not a reason to retry this fixed-size information request.
-		if err := b.st.conn.getServerInfo(msgBuilder, nil, func(buf []byte) error {
+		if err := b.st.conn.getServerInfo(ctx, msgBuilder, nil, func(buf []byte) error {
 			data = buf
 			return nil
 		}); err != nil {
@@ -401,9 +401,7 @@ func (b *Batch) Execute(ctx context.Context, tx *FBTransaction) (*BatchCompletio
 	}
 
 	if execTx == b.st.conn.internalTransaction && b.st.conn.config.Autocommit && !b.st.conn.explicitTransaction {
-		commitCtx, cancel := cleanupContext(ctx)
-		defer cancel()
-		if err := b.st.conn.commitInternalTx(commitCtx, execTx); err != nil {
+		if err := b.st.conn.commitInternalTx(ctx, execTx); err != nil {
 			return completion, err
 		}
 	}
@@ -477,7 +475,7 @@ func (b *Batch) sendReleaseOp(ctx context.Context, op int) error {
 func (b *Batch) receiveGenericResponse(ctx context.Context) error {
 	msg, err := b.st.conn.receiveMessage()
 	if err != nil {
-		b.st.conn.asyncCloseAfterRead(err)
+		b.st.conn.asyncCloseAfterRead(ctx, err)
 		return normalizeTimeoutError(ctx, err)
 	}
 	switch m := msg.(type) {
@@ -512,7 +510,7 @@ func (b *Batch) withConn(ctx context.Context, fn func() error) (err error) {
 		}
 	}()
 
-	if err := b.st.conn.beforeRequest(); err != nil {
+	if err := b.st.conn.beforeRequest(ctx); err != nil {
 		return err
 	}
 
@@ -532,7 +530,7 @@ func (b *Batch) withConn(ctx context.Context, fn func() error) (err error) {
 func (b *Batch) receiveCompletion(ctx context.Context) (*BatchCompletion, error) {
 	msg, err := b.st.conn.receiveMessage()
 	if err != nil {
-		b.st.conn.asyncCloseAfterRead(err)
+		b.st.conn.asyncCloseAfterRead(ctx, err)
 		return nil, normalizeTimeoutError(ctx, err)
 	}
 

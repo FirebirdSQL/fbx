@@ -63,7 +63,7 @@ func (c *ServiceConn) requestService(ctx context.Context, request fbproto.Client
 	}
 	defer fbConn.unlock()
 
-	if err := fbConn.beforeRequest(); err != nil {
+	if err := fbConn.beforeRequest(ctx); err != nil {
 		return nil, err
 	}
 

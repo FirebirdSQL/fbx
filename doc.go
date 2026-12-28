@@ -119,9 +119,11 @@ response leaves the outcome unknown. An error freeing a statement after a
 confirmed commit does not undo the saved changes. Cleanup errors preserve the
 original error and cannot turn an unsafe retry into a safe one.
 
-A failed autocommit resolves the driver's internal transaction before another
-query can use it. Rollback uses a separate, bounded context after cancellation;
-if it cannot be confirmed, the connection is closed. User-managed transactions
-remain the caller's responsibility.
+With autocommit enabled, Exec and Query use the operation's context for
+implicit commit and rollback. Query keeps this context through Rows.Close.
+Check Rows.Err for a commit error. If a statement or its commit fails, the
+driver can roll back while the context is active. If the internal transaction
+cannot be resolved, the driver discards the connection. The caller decides
+when to commit or roll back an explicit transaction.
 */
 package fbx

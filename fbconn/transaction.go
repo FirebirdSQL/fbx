@@ -28,7 +28,7 @@ func (tx *FBTransaction) Commit(ctx context.Context) error {
 	}
 	defer tx.Connection.unlock()
 
-	if err = tx.Connection.beforeRequest(); err != nil {
+	if err = tx.Connection.beforeRequest(ctx); err != nil {
 		return err
 	}
 
@@ -49,12 +49,12 @@ func (tx *FBTransaction) Commit(ctx context.Context) error {
 		return tx.Connection.client.WriteMessage(&opCommit)
 	}); err != nil {
 		tx.Connection.asyncClose()
-		return operationerror.WithRetry(err, false)
+		return operationerror.WithRetry(normalizeTimeoutError(ctx, err), false)
 	}
 
 	msg, err := tx.Connection.receiveMessage()
 	if err != nil {
-		tx.Connection.asyncCloseAfterRead(err)
+		tx.Connection.asyncCloseAfterRead(ctx, err)
 		return operationerror.WithRetry(normalizeTimeoutError(ctx, err), false)
 	}
 
@@ -84,7 +84,7 @@ func (tx *FBTransaction) Rollback(ctx context.Context) error {
 	}
 	defer tx.Connection.unlock()
 
-	if err = tx.Connection.beforeRequest(); err != nil {
+	if err = tx.Connection.beforeRequest(ctx); err != nil {
 		return err
 	}
 
@@ -105,12 +105,12 @@ func (tx *FBTransaction) Rollback(ctx context.Context) error {
 		return tx.Connection.client.WriteMessage(&opRollback)
 	}); err != nil {
 		tx.Connection.asyncClose()
-		return operationerror.WithRetry(err, false)
+		return operationerror.WithRetry(normalizeTimeoutError(ctx, err), false)
 	}
 
 	msg, err := tx.Connection.receiveMessage()
 	if err != nil {
-		tx.Connection.asyncCloseAfterRead(err)
+		tx.Connection.asyncCloseAfterRead(ctx, err)
 		return operationerror.WithRetry(normalizeTimeoutError(ctx, err), false)
 	}
 	switch m := msg.(type) {

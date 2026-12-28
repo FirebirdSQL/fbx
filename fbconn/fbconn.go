@@ -84,8 +84,6 @@ type FbConn struct {
 
 	config *Config
 
-	target connectTarget
-
 	statusMu         sync.Mutex
 	status           byte // One of connStatus* constants
 	protocolFeatures ProtocolFeatures
@@ -238,6 +236,9 @@ func ConnectConfig(ctx context.Context, config *Config) (*FbConn, error) {
 			_ = fbConn.conn.Close()
 			return nil, &ConnectError{Config: config, err: fmt.Errorf("AfterConnect error: %w", err)}
 		}
+		if fbConn.IsClosed() {
+			return nil, &ConnectError{Config: config, err: fbConn.closedError()}
+		}
 	}
 
 	return fbConn, nil
@@ -274,6 +275,11 @@ func connectConfig(ctx context.Context, config *Config, target connectTarget) (*
 	if len(errs) > 0 {
 		allErrors = append(allErrors, errs...)
 		return nil, &ConnectError{Config: config, err: errors.Join(allErrors...)}
+	}
+	// Check the selected connection after Unwatch and validation. Reporting a
+	// late close as a failed attempt could repeat op_create on another host.
+	if fbConn.IsClosed() {
+		return nil, &ConnectError{Config: config, err: fbConn.closedError()}
 	}
 
 	return fbConn, nil
@@ -691,7 +697,6 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 ) (*FbConn, error) {
 	fbConn := new(FbConn)
 	fbConn.config = config
-	fbConn.target = target
 	fbConn.eventHost = connectConfig.originalHostname
 	if fbConn.eventHost == "" {
 		fbConn.eventHost = config.Host
@@ -718,12 +723,10 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 		return nil, newPerDialConnectError("dial error", err)
 	}
 
-	fbConn.contextHandler = config.BuildContextWatcherHandler(fbConn)
-	fbConn.contextWatcher = ctxwatch.NewContextWatcher(fbConn.contextHandler)
+	fbConn.status = connStatusConnecting
+	fbConn.initContextWatcher()
 	fbConn.contextWatcher.Watch(ctx)
 	defer fbConn.contextWatcher.Unwatch()
-
-	fbConn.status = connStatusConnecting
 
 	fbConn.Encoding, err = fbproto.NewEncoding(config.Encoding)
 	if err != nil {
@@ -885,7 +888,7 @@ connectLoop:
 			_ = fbConn.conn.Close()
 			return nil, newPerDialConnectError("opServiceAttach failed", err)
 		}
-		fbConn.status = connStatusIdle
+		fbConn.markAttached()
 		return fbConn, nil
 	}
 
@@ -973,22 +976,20 @@ connectLoop:
 		_ = fbConn.conn.Close()
 		return nil, newPerDialConnectError(attachAction+" failed", err)
 	}
-
-	fbConn.status = connStatusIdle
-
-	err = fbConn.getDatabaseInfo([]byte{
-		fbproto.Isc_info_firebird_version,
-		fbproto.Isc_info_attachment_id,
-		fbproto.Isc_info_end,
-	}, fbConn.parseDatabaseInfo)
-
-	if err != nil {
-		_ = fbConn.conn.Close()
-		return nil, newPerDialConnectError("error while trying to get database info", err)
+	if fbConn.markAttached() {
+		err = fbConn.getDatabaseInfo(ctx, []byte{
+			fbproto.Isc_info_firebird_version,
+			fbproto.Isc_info_attachment_id,
+			fbproto.Isc_info_end,
+		}, fbConn.parseDatabaseInfo)
+		if err != nil {
+			_ = fbConn.conn.Close()
+			return nil, newPerDialConnectError("error while trying to get database info", err)
+		}
 	}
 
-	if config.ValidateConnect != nil {
-		fbConn.contextWatcher.Unwatch()
+	fbConn.contextWatcher.Unwatch()
+	if config.ValidateConnect != nil && !fbConn.IsClosed() {
 		err = config.ValidateConnect(ctx, fbConn)
 		if err != nil {
 			if _, ok := err.(*NotPreferredError); !ignoreNotPreferredErr || !ok {
@@ -1069,7 +1070,7 @@ type requestStartHandler interface {
 	HandleBeforeRequest() error
 }
 
-func (fbConn *FbConn) beforeRequest() error {
+func (fbConn *FbConn) beforeRequest(ctx context.Context) error {
 	if fbConn == nil || fbConn.contextHandler == nil {
 		return nil
 	}
@@ -1077,6 +1078,12 @@ func (fbConn *FbConn) beforeRequest() error {
 	handler, ok := fbConn.contextHandler.(requestStartHandler)
 	if !ok {
 		return nil
+	}
+
+	// Leave a pending reset for the next live request. Custom handlers retain
+	// their opportunity to report a connection error before the context check.
+	if h, ok := handler.(*CancelRequestContextWatcherHandler); ok && h.pendingCancelReset.Load() && ctx.Err() != nil {
+		return newContextAlreadyDoneError(ctx)
 	}
 
 	if err := handler.HandleBeforeRequest(); err != nil {
@@ -1218,9 +1225,15 @@ func (fbConn *FbConn) ActiveTx() bool {
 	return len(fbConn.activeTransactions) > 0
 }
 
+// ActiveBoundTx reports whether the transaction currently bound to the
+// connection is open. Other transactions on the same connection are excluded.
+func (fbConn *FbConn) ActiveBoundTx() bool {
+	return fbConn.internalTransaction != nil && !fbConn.internalTransaction.Closed
+}
+
 // ActiveExplicitTx returns true if the connection has an active user-managed transaction.
 func (fbConn *FbConn) ActiveExplicitTx() bool {
-	return fbConn.explicitTransaction && fbConn.internalTransaction != nil && !fbConn.internalTransaction.Closed
+	return fbConn.explicitTransaction && fbConn.ActiveBoundTx()
 }
 
 // Client returns the underlying *fbproto.Client
@@ -1346,7 +1359,7 @@ func (fbConn *FbConn) DropDatabase(ctx context.Context) (err error) {
 	}
 	defer fbConn.unlock()
 
-	if err = fbConn.beforeRequest(); err != nil {
+	if err = fbConn.beforeRequest(ctx); err != nil {
 		return err
 	}
 
@@ -1403,12 +1416,12 @@ func (fbConn *FbConn) asyncClose() {
 	fbConn.asyncCloseWithTimeout(0)
 }
 
-// asyncCloseAfterRead attempts a bounded disconnect after a read timeout. The
-// caller must have finished reading and must not perform further protocol I/O.
-// Other read errors still close the transport immediately.
-func (fbConn *FbConn) asyncCloseAfterRead(err error) {
+// A canceled operation may still be running on the server. Close the transport
+// without queuing a disconnect behind it and holding a pool slot during the drain.
+// For an independent network timeout, attempt the usual bounded disconnect.
+func (fbConn *FbConn) asyncCloseAfterRead(ctx context.Context, err error) {
 	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
+	if errors.As(err, &netErr) && netErr.Timeout() && ctx.Err() == nil {
 		fbConn.asyncCloseWithTimeout(cleanupGracePeriod)
 	} else {
 		fbConn.asyncClose()
@@ -1698,7 +1711,7 @@ func (fbConn *FbConn) prepareTx(ctx context.Context, tx *FBTransaction, sql stri
 	}
 	defer fbConn.unlock()
 
-	if err := fbConn.beforeRequest(); err != nil {
+	if err := fbConn.beforeRequest(ctx); err != nil {
 		return nil, err
 	}
 
@@ -1741,7 +1754,7 @@ func (fbConn *FbConn) internalPrepareTx(
 
 	msg, err := fbConn.receiveMessage()
 	if err != nil {
-		fbConn.asyncCloseAfterRead(err)
+		fbConn.asyncCloseAfterRead(ctx, err)
 		return nil, normalizeTimeoutError(ctx, err)
 	}
 
@@ -1759,7 +1772,7 @@ func (fbConn *FbConn) internalPrepareTx(
 
 	msg, err = fbConn.receiveMessage()
 	if err != nil {
-		fbConn.asyncCloseAfterRead(err)
+		fbConn.asyncCloseAfterRead(ctx, err)
 		return nil, normalizeTimeoutError(ctx, err)
 	}
 	var deferExecute bool
@@ -1781,7 +1794,7 @@ func (fbConn *FbConn) internalPrepareTx(
 	}
 
 	statementInfo := StatementInfo{}
-	err = fbConn.getInfoStatement(statementHandle, statementInfo.parseInfo)
+	err = fbConn.getInfoStatement(ctx, statementHandle, statementInfo.parseInfo)
 	if err != nil {
 		if fbConn.IsClosed() {
 			return nil, err
@@ -1915,7 +1928,7 @@ func (fbConn *FbConn) ExecImmediateTx(ctx context.Context, tx *FBTransaction, sq
 		return err
 	}
 
-	if err = fbConn.beforeRequest(); err != nil {
+	if err = fbConn.beforeRequest(ctx); err != nil {
 		fbConn.unlock()
 		return err
 	}
@@ -1957,7 +1970,7 @@ func (fbConn *FbConn) ExecImmediateTx(ctx context.Context, tx *FBTransaction, sq
 			fbConn.contextWatcher.Unwatch()
 		}
 		fbConn.unlock()
-		fbConn.asyncCloseAfterRead(err)
+		fbConn.asyncCloseAfterRead(ctx, err)
 		return operationerror.WithRetry(normalizeTimeoutError(ctx, err), false)
 	}
 
@@ -2044,17 +2057,13 @@ func (fbConn *FbConn) ExecParamsTx(ctx context.Context, tx *FBTransaction, sql s
 	}
 
 	rr := st.Exec(ctx, paramValues)
+	rr.ownsStatement = st
 	if rr.err != nil {
-		cleanupCtx, cancel := cleanupContext(ctx)
-		rr.err = operationerror.Join(rr.err, st.Deallocate(cleanupCtx))
-		cancel()
-
+		rr.releaseOwnedStatement()
 		if rbErr := fbConn.rollbackInternalTxIfAutocommitOnError(ctx, tx, rr.err); rbErr != nil {
 			rr.err = operationerror.Join(rr.err, fmt.Errorf("rollback internal tx: %w", rbErr))
 		}
-		return rr
 	}
-	rr.ownsStatement = st
 	return rr
 }
 
@@ -2082,6 +2091,12 @@ func (fbConn *FbConn) Rollback(ctx context.Context) error {
 	return fbConn.internalTransaction.Rollback(ctx)
 }
 
+// RollbackAutocommitTx rolls back the current driver-managed transaction, if
+// any. A failed rollback makes the connection unusable.
+func (fbConn *FbConn) RollbackAutocommitTx(ctx context.Context) error {
+	return fbConn.rollbackOwnedInternalTx(ctx, fbConn.internalTransaction)
+}
+
 // Disconnect ask server to close remote port
 func (fbConn *FbConn) Disconnect(ctx context.Context) error {
 	var err error
@@ -2090,7 +2105,7 @@ func (fbConn *FbConn) Disconnect(ctx context.Context) error {
 	}
 	defer fbConn.unlock()
 
-	if err = fbConn.beforeRequest(); err != nil {
+	if err = fbConn.beforeRequest(ctx); err != nil {
 		return err
 	}
 
@@ -2340,7 +2355,7 @@ func (fbConn *FbConn) getArray(ctx context.Context, tx *FBTransaction, arrayId i
 	msg, err := fbConn.client.ReadSlice(datatype, l)
 
 	if err != nil {
-		fbConn.asyncCloseAfterRead(err)
+		fbConn.asyncCloseAfterRead(ctx, err)
 		return nil, normalizeTimeoutError(ctx, err)
 	}
 	if err := fbConn.handleServerMessage(msg); err != nil {
@@ -2385,7 +2400,7 @@ func (fbConn *FbConn) putArray(ctx context.Context, tx *FBTransaction, array []b
 	msg, err := fbConn.receiveMessage()
 
 	if err != nil {
-		fbConn.asyncCloseAfterRead(err)
+		fbConn.asyncCloseAfterRead(ctx, err)
 		return nil, normalizeTimeoutError(ctx, err)
 	}
 
@@ -2583,8 +2598,7 @@ func (rr *ResultReader) NextRow() bool {
 			return false
 		}
 		if fetchCanceled {
-			// Execute may already be partially sent and Close will finish it.
-			// This cancellation is therefore not safe to retry.
+			// A large Execute may already have reached the server before Fetch.
 			rr.concludeCommand(QueryStatus{}, &errTimeout{err: rr.ctx.Err()})
 			return false
 		}
@@ -2598,7 +2612,7 @@ func (rr *ResultReader) NextRow() bool {
 
 		msg, err := rr.fbConn.receiveMessage()
 		if err != nil {
-			rr.fbConn.asyncCloseAfterRead(err)
+			rr.fbConn.asyncCloseAfterRead(rr.ctx, err)
 			rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(rr.ctx, err))
 			rr.fbConn.contextWatcher.Unwatch()
 			return false
@@ -2640,7 +2654,7 @@ func (rr *ResultReader) receiveDeferredExecute(fetchSent bool) error {
 	rr.deferredExecute = false
 	msg, err := rr.fbConn.receiveMessage()
 	if err != nil {
-		rr.fbConn.asyncCloseAfterRead(err)
+		rr.fbConn.asyncCloseAfterRead(rr.ctx, err)
 		return normalizeTimeoutError(rr.ctx, err)
 	}
 	switch m := msg.(type) {
@@ -2681,16 +2695,19 @@ func (fbConn *FbConn) discardFetchAfterFailedExecute() error {
 	return fmt.Errorf("unexpected response %T to fetch after failed execute", msg)
 }
 
-func (rr *ResultReader) finishDeferredExecute() error {
-	if !rr.deferredExecute {
-		return nil
-	}
+func (rr *ResultReader) finishDeferredExecute(stopOnCancel bool) error {
 	rr.fbConn.deferredExecutePending.Store(false)
 	if rr.fbConn.IsClosed() {
 		rr.deferredExecute = false
 		return ErrConnClosed
 	}
-	if err := rr.fbConn.flushWithPotentialWriteReadDeadlock(); err != nil {
+	err := rr.fbConn.withWriteLock(func() error {
+		if stopOnCancel && rr.ctx.Err() != nil {
+			return &errTimeout{err: rr.ctx.Err()}
+		}
+		return rr.fbConn.flushWithPotentialWriteReadDeadlockLocked()
+	})
+	if err != nil {
 		rr.deferredExecute = false
 		rr.fbConn.asyncClose()
 		return normalizeTimeoutError(rr.ctx, err)
@@ -2741,7 +2758,7 @@ func (rr *ResultReader) receiveFetchRow() ([][]byte, bool) {
 		err = rr.fbConn.handleServerMessage(msg)
 	}
 	if err != nil {
-		rr.fbConn.asyncCloseAfterRead(err)
+		rr.fbConn.asyncCloseAfterRead(rr.ctx, err)
 		rr.concludeCommand(QueryStatus{}, normalizeTimeoutError(rr.ctx, err))
 		return nil, false
 	}
@@ -2848,8 +2865,7 @@ func (rr *ResultReader) SetCallerErr(err error) {
 	}
 }
 
-// cleanupGracePeriod bounds cleanup network calls (e.g. op_free_statement) that
-// must run even after the caller's ctx has been cancelled.
+// cleanupGracePeriod bounds individual network cleanup operations such as op_free_statement.
 const cleanupGracePeriod = 5 * time.Second
 
 // cleanupContext detaches from parent cancellation but preserves Values, with a
@@ -2858,17 +2874,14 @@ func cleanupContext(parent context.Context) (context.Context, context.CancelFunc
 	return context.WithTimeout(context.WithoutCancel(parent), cleanupGracePeriod)
 }
 
-// commitInternalTx rolls back a rejected implicit commit so the next request
-// cannot reuse the failed transaction and commit its changes.
+// commitInternalTx resolves the implicit transaction before it can be reused.
 func (fbConn *FbConn) commitInternalTx(ctx context.Context, tx *FBTransaction) error {
 	err := tx.Commit(ctx)
 	if err == nil {
 		return nil
 	}
-	if !fbConn.IsClosed() {
-		if rbErr := fbConn.rollbackOwnedInternalTx(ctx, tx); rbErr != nil {
-			err = operationerror.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
-		}
+	if rbErr := fbConn.rollbackOwnedInternalTx(ctx, tx); rbErr != nil && !errors.Is(err, rbErr) {
+		err = operationerror.Join(err, fmt.Errorf("rollback internal tx: %w", rbErr))
 	}
 	return &fbconnError{err: err, safeToRetry: false}
 }
@@ -2892,42 +2905,47 @@ func (fbConn *FbConn) rollbackOwnedInternalTx(ctx context.Context, tx *FBTransac
 	if !fbConn.config.Autocommit || fbConn.explicitTransaction || fbConn.IsClosed() {
 		return nil
 	}
-	cleanupCtx, cancel := cleanupContext(ctx)
-	defer cancel()
-	if err := tx.Rollback(cleanupCtx); err != nil {
-		// A failed rollback leaves the state of the implicit transaction unknown,
-		// so the connection must not be reused even when the error is not fatal.
-		fbConn.asyncClose()
-		return err
+	err := ctx.Err()
+	if err == nil {
+		err = tx.Rollback(ctx)
 	}
-	return nil
+	if err != nil {
+		// The next request must not inherit an unresolved implicit transaction.
+		fbConn.asyncClose()
+	}
+	return err
 }
 
-// Close consumes any remaining result data and returns the command tag or
-// error.
+func (rr *ResultReader) releaseOwnedStatement() {
+	if rr.ownsStatement == nil {
+		return
+	}
+	if err := rr.ownsStatement.Deallocate(rr.ctx); err != nil {
+		// ExecParams does not give the caller a statement to release later.
+		rr.fbConn.asyncClose()
+		rr.err = operationerror.Join(rr.err, err)
+	}
+	rr.ownsStatement = nil
+}
+
+// Close consumes any remaining result data and returns the command tag or error.
+// For ExecParams and ExecParamsTx, it releases the temporary statement using
+// the request context before committing an implicit transaction in autocommit mode.
 func (rr *ResultReader) Close() (QueryStatus, error) {
 	if !rr.closed {
 		_, _ = rr.closeWithoutCommit()
 		rr.fbConn.contextWatcher.Unwatch()
 		rr.fbConn.unlock()
 
-		if rr.ownsStatement != nil && !rr.ownsStatement.closed {
-			ctx, cancel := cleanupContext(rr.ctx)
-			if dErr := rr.ownsStatement.Deallocate(ctx); dErr != nil {
-				rr.err = operationerror.Join(rr.err, dErr)
-			}
-			cancel()
-		}
+		rr.releaseOwnedStatement()
 
 		if rr.boundTransaction != nil && !rr.boundTransaction.Closed && rr.boundTransaction == rr.fbConn.internalTransaction && rr.fbConn.config.Autocommit && !rr.fbConn.explicitTransaction {
 			if rr.err != nil {
 				if rbErr := rr.fbConn.rollbackInternalTxIfAutocommitOnError(rr.ctx, rr.boundTransaction, rr.err); rbErr != nil {
 					rr.err = operationerror.Join(rr.err, fmt.Errorf("rollback internal tx: %w", rbErr))
 				}
-			} else {
-				if err := rr.fbConn.commitInternalTx(context.Background(), rr.boundTransaction); err != nil {
-					rr.SetCallerErr(err)
-				}
+			} else if err := rr.fbConn.commitInternalTx(rr.ctx, rr.boundTransaction); err != nil {
+				rr.SetCallerErr(err)
 			}
 		}
 	}
@@ -2937,17 +2955,21 @@ func (rr *ResultReader) Close() (QueryStatus, error) {
 func (rr *ResultReader) closeWithoutCommit() (QueryStatus, error) {
 	if !rr.closed {
 		if rr.deferredExecute {
-			// Stop the request watcher before flushing the buffered Execute. A
-			// canceled query must not cancel its own protocol cleanup. Internal
-			// metadata reads need the same bounded cleanup as public Close.
-			rr.fbConn.contextWatcher.Unwatch()
-			cleanupWatcher := ctxwatch.NewContextWatcher(&DeadlineContextWatcherHandler{
-				Conn:          rr.fbConn.conn,
-				DeadlineDelay: cleanupGracePeriod,
-			})
-			cleanupWatcher.Watch(rr.ctx)
-			defer cleanupWatcher.Unwatch()
-			if err := rr.finishDeferredExecute(); err != nil {
+			h, ok := rr.fbConn.contextHandler.(*DeadlineContextWatcherHandler)
+			stopOnCancel := ok && h.DeadlineDelay <= 0
+			if !stopOnCancel {
+				// Custom handlers historically allow Close to finish Execute and
+				// preserve the session even after the request was canceled.
+				rr.fbConn.contextWatcher.Unwatch()
+				cleanupWatcher := ctxwatch.NewContextWatcher(&DeadlineContextWatcherHandler{
+					Conn:          rr.fbConn.conn,
+					DeadlineDelay: cleanupGracePeriod,
+					owner:         rr.fbConn,
+				})
+				cleanupWatcher.Watch(rr.ctx)
+				defer cleanupWatcher.Unwatch()
+			}
+			if err := rr.finishDeferredExecute(stopOnCancel); err != nil {
 				rr.concludeCommand(QueryStatus{}, err)
 			}
 		}
@@ -2972,12 +2994,13 @@ func (rr *ResultReader) populateRowsAffected() error {
 	}
 
 	err := rr.fbConn.getInfoSQlRecords(
+		rr.ctx,
 		rr.statementDescription.StatementHandle,
 		rr.statementDescription.StatementInfo.Counts.parseInfo,
 	)
 	if err != nil {
 		rr.rowsInfoPopulated = true
-		return err
+		return normalizeTimeoutError(rr.ctx, err)
 	}
 
 	rows := rr.statementDescription.GetAffectedCount()
@@ -3043,14 +3066,13 @@ func (fbConn *FbConn) CheckConn() error {
 }
 
 // Ping pings the server
-func (fbConn *FbConn) Ping(ctx context.Context) error {
-	var err error
+func (fbConn *FbConn) Ping(ctx context.Context) (err error) {
 	if err = fbConn.lock(); err != nil {
 		return err
 	}
 	defer fbConn.unlock()
 
-	if err = fbConn.beforeRequest(); err != nil {
+	if err = fbConn.beforeRequest(ctx); err != nil {
 		return err
 	}
 
@@ -3061,7 +3083,12 @@ func (fbConn *FbConn) Ping(ctx context.Context) error {
 		default:
 		}
 		fbConn.contextWatcher.Watch(ctx)
-		defer fbConn.contextWatcher.Unwatch()
+		defer func() {
+			fbConn.contextWatcher.Unwatch()
+			if err == nil && fbConn.IsClosed() {
+				err = fbConn.closedError()
+			}
+		}()
 	}
 
 	if err = fbConn.withWriteLockAndFlush(func() error {
@@ -3073,7 +3100,7 @@ func (fbConn *FbConn) Ping(ctx context.Context) error {
 
 	msg, err := fbConn.receiveMessage()
 	if err != nil {
-		fbConn.asyncCloseAfterRead(err)
+		fbConn.asyncCloseAfterRead(ctx, err)
 		return normalizeTimeoutError(ctx, err)
 	}
 
@@ -3269,8 +3296,7 @@ func Construct(hc *HijackedConn) (*FbConn, error) {
 		activeStatements:   make(map[*Statement]struct{}),
 	}
 
-	fbConn.contextHandler = hc.Config.BuildContextWatcherHandler(fbConn)
-	fbConn.contextWatcher = ctxwatch.NewContextWatcher(fbConn.contextHandler)
+	fbConn.initContextWatcher()
 
 	fbConn.bgReader = bgreader.New(fbConn.conn)
 	fbConn.bgReaderStarted = make(chan struct{})
@@ -3337,7 +3363,7 @@ func (fbConn *FbConn) startTransactionTPB(ctx context.Context, tpb []byte, locke
 		}
 		defer fbConn.unlock()
 
-		if err := fbConn.beforeRequest(); err != nil {
+		if err := fbConn.beforeRequest(ctx); err != nil {
 			return nil, err
 		}
 
@@ -3377,7 +3403,7 @@ func (fbConn *FbConn) startTransactionTPB(ctx context.Context, tpb []byte, locke
 
 	msg, err := fbConn.receiveMessage()
 	if err != nil {
-		fbConn.asyncCloseAfterRead(err)
+		fbConn.asyncCloseAfterRead(ctx, err)
 		return nil, normalizeTimeoutError(ctx, err)
 	}
 
@@ -3395,12 +3421,45 @@ func (fbConn *FbConn) startTransactionTPB(ctx context.Context, tpb []byte, locke
 	}
 }
 
+func (fbConn *FbConn) initContextWatcher() {
+	fbConn.contextHandler = fbConn.config.BuildContextWatcherHandler(fbConn)
+	if h, ok := fbConn.contextHandler.(*DeadlineContextWatcherHandler); ok {
+		h.owner = fbConn
+	}
+	fbConn.contextWatcher = ctxwatch.NewContextWatcher(fbConn.contextHandler)
+}
+
+// A successful attach must not reopen a connection closed during the handshake.
+func (fbConn *FbConn) markAttached() bool {
+	fbConn.statusMu.Lock()
+	defer fbConn.statusMu.Unlock()
+	if fbConn.status != connStatusConnecting {
+		return false
+	}
+	fbConn.status = connStatusIdle
+	return true
+}
+
+// Called after Unwatch when the caller needs a usable connection.
+func (fbConn *FbConn) closedError() error {
+	h, _ := fbConn.contextHandler.(*DeadlineContextWatcherHandler)
+	if cancel, ok := fbConn.contextHandler.(*CancelRequestContextWatcherHandler); ok {
+		h = cancel.connectDeadline
+	}
+	if h != nil && h.err != nil {
+		return operationerror.WithRetry(h.err, false)
+	}
+	return ErrConnClosed
+}
+
 // DeadlineContextWatcherHandler handles canceled contexts by setting a deadline on a net.Conn.
 type DeadlineContextWatcherHandler struct {
 	Conn net.Conn
 
 	// DeadlineDelay is the delay to set on the deadline set on net.Conn when the context is canceled.
 	DeadlineDelay time.Duration
+
+	owner *FbConn
 
 	// err is safe to read after ContextWatcher.Unwatch returns.
 	err error
@@ -3418,6 +3477,11 @@ func (h *DeadlineContextWatcherHandler) HandleUnwatchAfterCancel() {
 		h.err = errors.Join(h.err, err)
 		_ = h.Conn.Close()
 	}
+	// Unwatch has waited for HandleCancel. Either deadline failure closed
+	// the socket, even if the operation already received a successful reply.
+	if h.err != nil && h.owner != nil {
+		h.owner.asyncClose()
+	}
 }
 
 // CancelRequestContextWatcherHandler manages cancel state around each watched request and handles canceled contexts by
@@ -3434,6 +3498,7 @@ type CancelRequestContextWatcherHandler struct {
 	// CancelResetTimeout is the timeout for cancel state operations (enable/disable).
 	CancelResetTimeout time.Duration
 
+	connectDeadline                *DeadlineContextWatcherHandler
 	cancelFinishedChan             chan struct{}
 	handleUnwatchAfterCancelCalled func()
 	requestCancelEnabled           atomic.Bool
@@ -3458,6 +3523,13 @@ func (h *CancelRequestContextWatcherHandler) HandleBeforeRequest() error {
 }
 
 func (h *CancelRequestContextWatcherHandler) HandleWatch(context.Context) {
+	// The handshake starts before BuildFrontend and cannot carry op_cancel.
+	// Choose the handler here, before cancellation can race with client setup.
+	if h.Conn != nil && h.Conn.status == connStatusConnecting {
+		h.connectDeadline = &DeadlineContextWatcherHandler{Conn: h.Conn.conn, owner: h.Conn}
+		return
+	}
+	h.connectDeadline = nil
 	if !h.canManageCancelState() {
 		return
 	}
@@ -3472,7 +3544,11 @@ func (h *CancelRequestContextWatcherHandler) HandleWatch(context.Context) {
 	h.requestCancelEnabled.Store(true)
 }
 
-func (h *CancelRequestContextWatcherHandler) HandleCancel(context.Context) {
+func (h *CancelRequestContextWatcherHandler) HandleCancel(ctx context.Context) {
+	if h.connectDeadline != nil {
+		h.connectDeadline.HandleCancel(ctx)
+		return
+	}
 	h.cancelFinishedChan = make(chan struct{})
 	h.handleUnwatchAfterCancelCalled = func() {}
 
@@ -3574,6 +3650,10 @@ func (h *CancelRequestContextWatcherHandler) canManageCancelState() bool {
 }
 
 func (h *CancelRequestContextWatcherHandler) HandleUnwatchAfterCancel() {
+	if h.connectDeadline != nil {
+		h.connectDeadline.HandleUnwatchAfterCancel()
+		return
+	}
 	h.handleUnwatchAfterCancelCalled()
 	<-h.cancelFinishedChan
 

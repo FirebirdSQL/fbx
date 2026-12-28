@@ -38,7 +38,7 @@ func (c *Conn) execBatchRows(ctx context.Context, tx *dbTx, sql string, mode Que
 		// Prepare may have started a transaction even if encoding failed or
 		// the batch was empty. Execute already finishes it on its normal path.
 		if releaseInternalTx && !c.IsClosed() {
-			rbErr := c.Rollback(cleanupCtx)
+			rbErr := c.Rollback(ctx)
 			if rbErr != nil && !errors.Is(rbErr, fbconn.ErrTransactionClosed) {
 				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("rollback internal tx: %w", rbErr))
 			}

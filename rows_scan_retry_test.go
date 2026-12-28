@@ -53,19 +53,20 @@ func TestRowsScanFailureDoesNotAuthorizeRetry(t *testing.T) {
 						return config
 					}
 					fbxtest.RunWithQueryExecModes(ctx, t, ctr, nil, func(ctx context.Context, t testing.TB, conn *fbx.Conn) {
+						observerConfig := conn.Config()
+						observerConfig.DefaultQueryExecMode = fbx.QueryExecModeExec
+						observer := mustConnect(t, observerConfig)
+						t.Cleanup(func() { closeConn(t, observer) })
 						table := fmt.Sprintf("FBX_SCAN_%x", time.Now().UnixNano())
-						_, err := conn.Exec(ctx, "create table "+table+" (id integer, payload blob sub_type 0)")
+						_, err := observer.Exec(ctx, "create table "+table+" (id integer primary key, payload blob sub_type 0)")
 						require.NoError(t, err)
-						defer func() {
+						// The runner closes the tested connection and its cached statements before cleanup.
+						t.Cleanup(func() {
 							cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 							defer cancel()
-							// Cached verification queries keep the table in use on some servers.
-							if !assert.NoError(t, conn.DeallocateAll(cleanupCtx)) {
-								return
-							}
-							_, err := conn.Exec(cleanupCtx, "drop table "+table, fbx.QueryExecModeExec)
+							_, err := observer.Exec(cleanupCtx, "drop table "+table)
 							assert.NoError(t, err)
-						}()
+						})
 
 						queryCtx, stop := context.WithCancel(ctx)
 						defer stop()
@@ -110,6 +111,12 @@ func TestRowsScanFailureDoesNotAuthorizeRetry(t *testing.T) {
 							require.ErrorAs(t, err, &scanErr)
 							assert.Equal(t, 0, scanErr.ColumnIndex)
 							assert.Equal(t, column, scanErr.FieldName)
+						}
+						if failure == "blob" {
+							require.True(t, conn.IsClosed())
+							_, err = observer.Exec(ctx, "insert into "+table+" (id) values (1)")
+							require.NoError(t, err, "closing the connection must roll back the pending INSERT")
+							return
 						}
 						require.False(t, conn.IsClosed())
 						require.False(t, conn.FbConn().IsBusy())

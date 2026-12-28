@@ -234,9 +234,7 @@ func TestAsyncCloseAfterReadDisconnectsAndDrains(t *testing.T) {
 				require.NoError(t, peer.EnableCompression())
 			}
 
-			ctx, cancel := context.WithCancel(context.Background())
-			conn.contextWatcher.Watch(ctx)
-			cancel()
+			require.NoError(t, clientConn.SetReadDeadline(time.Now()))
 			_, err := conn.receiveMessage()
 			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 			require.NoError(t, clientConn.SetReadDeadline(time.Time{}))
@@ -257,9 +255,8 @@ func TestAsyncCloseAfterReadDisconnectsAndDrains(t *testing.T) {
 				serverDone <- err
 			}()
 
-			conn.asyncCloseAfterRead(err)
+			conn.asyncCloseAfterRead(context.Background(), err)
 			require.True(t, conn.IsClosed())
-			conn.contextWatcher.Unwatch()
 			require.NoError(t, <-serverDone)
 			waitCleanupDone(t, conn)
 			require.EqualValues(t, bgreader.StatusStopped, conn.bgReader.Status())
@@ -291,17 +288,14 @@ func TestAsyncCloseAfterReadTCPDoesNotResetPeer(t *testing.T) {
 				require.NoError(t, peer.EnableCompression())
 			}
 
-			ctx, cancel := context.WithCancel(context.Background())
-			conn.contextWatcher.Watch(ctx)
-			defer conn.contextWatcher.Unwatch()
-			cancel()
+			require.NoError(t, clientConn.SetReadDeadline(time.Now()))
 			_, readErr := conn.receiveMessage()
 			require.ErrorIs(t, readErr, os.ErrDeadlineExceeded)
 
 			_, err = peer.Write(bytes.Repeat([]byte("remaining response"), 4096))
 			require.NoError(t, err)
 			require.NoError(t, peer.Flush())
-			conn.asyncCloseAfterRead(readErr)
+			conn.asyncCloseAfterRead(context.Background(), readErr)
 			require.True(t, conn.IsClosed())
 
 			opcode, err := fbproto.NewXDRReader(peer).ReadInt32()
@@ -343,7 +337,7 @@ func TestAsyncCloseAfterReadDoesNotFlushFailedWrite(t *testing.T) {
 		return os.ErrDeadlineExceeded
 	})
 	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
-	conn.asyncCloseAfterRead(os.ErrDeadlineExceeded)
+	conn.asyncCloseAfterRead(context.Background(), os.ErrDeadlineExceeded)
 	require.NoError(t, serverConn.SetReadDeadline(time.Now().Add(time.Second)))
 	_, err = serverConn.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF)

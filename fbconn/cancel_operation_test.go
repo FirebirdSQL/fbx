@@ -1,11 +1,16 @@
 package fbconn
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net"
+	"os"
 	"testing"
 	"time"
 
+	"github.com/firebirdsql/fbx/fbconn/ctxwatch"
 	"github.com/firebirdsql/fbx/fbproto"
 	"github.com/stretchr/testify/require"
 )
@@ -90,6 +95,161 @@ func TestSendCancelOperationDeadlineErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPingDeadlineErrors(t *testing.T) {
+	failure := errors.New("deadline failed")
+	writeErr := errors.New("ping write failed")
+	for _, tt := range []struct {
+		name              string
+		set, reset, write error
+		want              error
+	}{
+		{name: "late cancellation"},
+		{name: "set", set: failure, want: failure},
+		{name: "reset", reset: failure, want: failure},
+		{name: "preserve write error", reset: failure, write: writeErr, want: writeErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			wire := &cancelDeadlineErrorConn{
+				cancel: cancel, deadlineSet: make(chan struct{}),
+				setErr: tt.set, resetErr: tt.reset, writeErr: tt.write,
+			}
+			cfg, err := ParseConfig("database=employee")
+			require.NoError(t, err)
+			conn, err := Construct(&HijackedConn{Conn: wire, Config: cfg, Client: fbproto.NewClient(wire, wire, nil)})
+			require.NoError(t, err)
+			defer conn.asyncClose()
+			conn.peekedMsg = &fbproto.OpResponse{}
+			err = conn.Ping(ctx)
+			require.ErrorIs(t, err, tt.want)
+			require.Equal(t, tt.want != nil, conn.IsClosed())
+			require.False(t, SafeToRetry(err))
+		})
+	}
+}
+
+func TestConnectCancelDuringBuildFrontend(t *testing.T) {
+	for _, mode := range []string{"deadline", "cancel request"} {
+		t.Run(mode, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer func() { _ = client.Close() }()
+			defer func() { _ = server.Close() }()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cfg, err := ParseConfig("host=127.0.0.1 database=employee")
+			require.NoError(t, err)
+			cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) { return client, nil }
+			if mode == "cancel request" {
+				cfg.BuildContextWatcherHandler = func(c *FbConn) ctxwatch.Handler {
+					return &CancelRequestContextWatcherHandler{Conn: c}
+				}
+			}
+			build := cfg.BuildFrontend
+			cfg.BuildFrontend = func(r io.Reader, w io.Writer) *fbproto.Client {
+				timer := time.AfterFunc(time.Second, func() { _ = server.Close() })
+				defer timer.Stop()
+				cancel()
+				_, err := r.Read(make([]byte, 1))
+				require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+				return build(r, w)
+			}
+			conn, err := ConnectConfig(ctx, cfg)
+			require.Nil(t, conn)
+			require.ErrorIs(t, err, context.Canceled)
+		})
+	}
+}
+
+func TestConnectDeadlineResetFailure(t *testing.T) {
+	for _, tc := range []struct {
+		target        connectTarget
+		create        bool
+		cancelRequest bool
+	}{
+		{target: connectTargetDatabase},
+		{target: connectTargetService},
+		{target: connectTargetDatabase, create: true},
+		{target: connectTargetDatabase, cancelRequest: true},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		wire := &cancelDeadlineErrorConn{
+			cancel: cancel, deadlineSet: make(chan struct{}), resetErr: errors.New("reset failed"),
+		}
+		cfg, err := ParseConfig("host=127.0.0.1 database=employee user=sysdba")
+		require.NoError(t, err)
+		cfg.AuthPluginList = []string{"Legacy_Auth"}
+		cfg.CreateDatabase = tc.create
+		if tc.cancelRequest {
+			cfg.BuildContextWatcherHandler = func(c *FbConn) ctxwatch.Handler {
+				return &CancelRequestContextWatcherHandler{Conn: c}
+			}
+		}
+		if tc.create {
+			cfg.Fallbacks = []*FallbackConfig{{Host: "127.0.0.2", Port: cfg.Port}}
+			// A retryable socket error cannot authorize another op_create.
+			wire.resetErr = &fbconnError{msg: "reset failed", safeToRetry: true}
+		}
+		cfg.DialFunc = func(_ context.Context, _, addr string) (net.Conn, error) {
+			require.NotContains(t, addr, "127.0.0.2", "must not create a second database")
+			return wire, nil
+		}
+		var replies bytes.Buffer
+		w := fbproto.NewXDRWriter(&replies)
+		encoding, err := fbproto.NewEncoding("UTF8")
+		require.NoError(t, err)
+		require.NoError(t, writeAuthenticatedProbeAccept(w, encoding))
+		require.NoError(t, writeProbeResponse(w, 42))
+		if tc.target == connectTargetDatabase {
+			require.NoError(t, writeProbeResponseData(w, 0, []byte{fbproto.Isc_info_end}))
+			cfg.ValidateConnect = func(context.Context, *FbConn) error {
+				t.Fatal("ValidateConnect received a closed connection")
+				return nil
+			}
+		}
+		cfg.BuildFrontend = func(_ io.Reader, out io.Writer) *fbproto.Client {
+			return fbproto.NewClient(&replies, out, encoding)
+		}
+		conn, err := connectConfig(ctx, cfg, tc.target)
+		cancel()
+		require.Nil(t, conn)
+		require.ErrorIs(t, err, wire.resetErr)
+		require.False(t, SafeToRetry(err))
+		require.Zero(t, replies.Len())
+	}
+}
+
+func TestConnectClosedDuringUnwatch(t *testing.T) {
+	cfg, err := ParseConfig("host=127.0.0.1 database=employee user=sysdba")
+	require.NoError(t, err)
+	cfg.AuthPluginList = []string{"Legacy_Auth"}
+	var replies bytes.Buffer
+	w := fbproto.NewXDRWriter(&replies)
+	encoding, err := fbproto.NewEncoding("UTF8")
+	require.NoError(t, err)
+	require.NoError(t, writeAuthenticatedProbeAccept(w, encoding))
+	require.NoError(t, writeProbeResponse(w, 42))
+	require.NoError(t, writeProbeResponseData(w, 0, []byte{fbproto.Isc_info_end}))
+	cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		return &deferredExecuteScriptConn{responses: bytes.NewReader(replies.Bytes())}, nil
+	}
+	var openAtUnwatch bool
+	cfg.BuildContextWatcherHandler = func(c *FbConn) ctxwatch.Handler {
+		return &serviceContextHandler{unwatch: func() {
+			openAtUnwatch = !c.IsClosed()
+			c.asyncClose()
+		}}
+	}
+	cfg.AfterConnect = func(context.Context, *FbConn) error {
+		t.Fatal("AfterConnect received a closed connection")
+		return nil
+	}
+	conn, err := ConnectConfig(t.Context(), cfg)
+	require.True(t, openAtUnwatch)
+	require.Nil(t, conn)
+	require.ErrorIs(t, err, ErrConnClosed)
 }
 
 func BenchmarkSendCancelOperation(b *testing.B) {

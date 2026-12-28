@@ -2,6 +2,7 @@ package fbconn
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -96,7 +97,7 @@ func (r *ServerInfoBufferReader) ReadInt64Value() (int64, error) {
 	return value, nil
 }
 
-func (fbConn *FbConn) getInfoStatement(statementHandle int, itemsParser func([]byte) error) error {
+func (fbConn *FbConn) getInfoStatement(ctx context.Context, statementHandle int, itemsParser func([]byte) error) error {
 	var continueIndex int
 	infoSize := 512 * 1024
 	msgBuilder := func() fbproto.ClientMessage {
@@ -110,10 +111,10 @@ func (fbConn *FbConn) getInfoStatement(statementHandle int, itemsParser func([]b
 		continueIndex = truncationError.Index
 		infoSize *= 2
 	}
-	return fbConn.getServerInfo(msgBuilder, truncationHandler, itemsParser)
+	return fbConn.getServerInfo(ctx, msgBuilder, truncationHandler, itemsParser)
 }
 
-func (fbConn *FbConn) getInfoSQlRecords(statementHandle int, itemsParser func([]byte) error) error {
+func (fbConn *FbConn) getInfoSQlRecords(ctx context.Context, statementHandle int, itemsParser func([]byte) error) error {
 	infoSize := 64
 	msgBuilder := func() fbproto.ClientMessage {
 		return &fbproto.OpInfoSQL{
@@ -125,10 +126,10 @@ func (fbConn *FbConn) getInfoSQlRecords(statementHandle int, itemsParser func([]
 	truncationHandler := func(truncationError InfoTruncationError) {
 		infoSize *= 2
 	}
-	return fbConn.getServerInfo(msgBuilder, truncationHandler, itemsParser)
+	return fbConn.getServerInfo(ctx, msgBuilder, truncationHandler, itemsParser)
 }
 
-func (fbConn *FbConn) getDatabaseInfo(infoItems []byte, itemsParser func([]byte) error) error {
+func (fbConn *FbConn) getDatabaseInfo(ctx context.Context, infoItems []byte, itemsParser func([]byte) error) error {
 	infoSize := 256
 	msgBuilder := func() fbproto.ClientMessage {
 		return &fbproto.OpInfoDatabase{
@@ -139,10 +140,10 @@ func (fbConn *FbConn) getDatabaseInfo(infoItems []byte, itemsParser func([]byte)
 	truncationHandler := func(truncationError InfoTruncationError) {
 		infoSize *= 2
 	}
-	return fbConn.getServerInfo(msgBuilder, truncationHandler, itemsParser)
+	return fbConn.getServerInfo(ctx, msgBuilder, truncationHandler, itemsParser)
 }
 
-func (fbConn *FbConn) getServerInfo(msgBuilder func() fbproto.ClientMessage, truncationHandler func(err InfoTruncationError), itemsParser func([]byte) error) error {
+func (fbConn *FbConn) getServerInfo(ctx context.Context, msgBuilder func() fbproto.ClientMessage, truncationHandler func(err InfoTruncationError), itemsParser func([]byte) error) error {
 	var err error
 	for {
 		if err = fbConn.withWriteLockAndFlush(func() error {
@@ -154,7 +155,7 @@ func (fbConn *FbConn) getServerInfo(msgBuilder func() fbproto.ClientMessage, tru
 
 		msg, err := fbConn.receiveMessage()
 		if err != nil {
-			fbConn.asyncCloseAfterRead(err)
+			fbConn.asyncCloseAfterRead(ctx, err)
 			return err
 		}
 		var respData []byte
