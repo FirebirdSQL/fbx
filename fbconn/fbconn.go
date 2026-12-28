@@ -9,7 +9,6 @@ import (
 	"io"
 	"math"
 	"net"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -255,10 +254,11 @@ func connectConfig(ctx context.Context, config *Config, target connectTarget) (*
 
 	var allErrors []error
 
-	if config.CreateDatabase &&
-		!isValidPageSize(config.PageSize) &&
-		config.PageSize != 0 {
-		return nil, errInvalidPageSize
+	if target == connectTargetDatabase {
+		err := validateConfig(config)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	connectConfigs, errs := buildConnectOneConfigs(ctx, config)
@@ -889,62 +889,10 @@ connectLoop:
 		return fbConn, nil
 	}
 
-	var dpb *fbproto.DPBWriterV2
-	if config.DPB == nil {
-		dpb = fbproto.NewDPBWriterV2()
-	} else {
-		dpb = fbproto.NewDPBWriterV2FromBytes(config.DPB)
-	}
-	dpb.PutInt32(fbproto.Isc_dpb_sql_dialect, 3)
-	if config.CreateDatabase {
-		dpb.PutInt32(fbproto.Isc_dpb_set_db_sql_dialect, 3)
-		if config.PageSize > 0 {
-			dpb.PutInt32(fbproto.Isc_dpb_page_size, int32(config.PageSize))
-		}
-		_, err := fbproto.NewEncoding(config.SetDbCharset)
-		if err != nil {
-			_ = fbConn.conn.Close()
-			return nil, newPerDialConnectError("database creation error", err)
-		}
-		dpb.PutString(fbproto.Isc_dpb_set_db_charset, config.SetDbCharset)
-	}
-	dpb.PutString(fbproto.Isc_dpb_lc_ctype, config.Encoding)
-	if config.User != "" {
-		dpb.PutString(fbproto.Isc_dpb_user_name, config.User)
-	}
-	if config.Role != "" {
-		dpb.PutString(fbproto.Isc_dpb_sql_role_name, config.Role)
-	}
-	if config.SystemUser != "" {
-		dpb.PutString(fbproto.Isc_dpb_os_user, config.SystemUser)
-	}
-	if config.SystemHost != "" {
-		dpb.PutString(fbproto.Isc_dpb_host_name, config.SystemHost)
-	}
-	if config.ClientVersion != "" {
-		dpb.PutString(fbproto.Isc_dpb_client_version, config.ClientVersion)
-	}
-	dpb.PutInt32(fbproto.Isc_dpb_process_id, int32(os.Getpid()))
-
-	dpb.PutString(fbproto.Isc_dpb_process_name, config.ApplicationName)
-	if searchPath, ok := config.AdditionalParams["search_path"]; ok {
-		dpb.PutString(fbproto.Isc_dpb_search_path, searchPath)
-	}
-	if timezone, ok := config.AdditionalParams["timezone"]; ok {
-		dpb.PutString(fbproto.Isc_dpb_session_time_zone, timezone)
-	}
-	dpb.PutString(fbproto.Isc_dpb_auth_plugin_list, authManager.BuildList())
-	if plugin := authManager.GetCurrentPlugin(); plugin != nil {
-		dpb.PutString(fbproto.Isc_dpb_auth_plugin_name, plugin.Name())
-	}
-	dpb.PutInt32(fbproto.Isc_dpb_utf8_filename, 1)
-	if fbConn.protocolFeatures.OpExecuteHaveBlobInlineCache {
-		dpb.PutInt32(fbproto.Isc_dpb_max_inline_blob_size, int32(config.MaxInlineBlobSize))
-		dpb.PutInt32(fbproto.Isc_dpb_max_blob_cache_size, int32(config.MaxBlobCacheSize))
-	}
-	if authSpecific := authManager.AuthSpecificData(); len(authSpecific) > 0 {
-		dpb.PutTag(fbproto.Isc_dpb_specific_auth_data)
-		dpb.PutBuffer(authSpecific)
+	dpb, err := buildDPB(config, authManager, fbConn.protocolFeatures.OpExecuteHaveBlobInlineCache)
+	if err != nil {
+		_ = fbConn.conn.Close()
+		return nil, newPerDialConnectError("dpb building failed", err)
 	}
 
 	var attachOrCreate fbproto.ClientMessage
@@ -953,12 +901,12 @@ connectLoop:
 		attachAction = "opCreate"
 		attachOrCreate = &fbproto.OpCreate{
 			File: config.Database,
-			DPB:  dpb.Bytes(),
+			DPB:  dpb,
 		}
 	} else {
 		attachOrCreate = &fbproto.OpAttach{
 			File: config.Database,
-			DPB:  dpb.Bytes(),
+			DPB:  dpb,
 		}
 	}
 
