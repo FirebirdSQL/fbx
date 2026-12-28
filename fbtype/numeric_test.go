@@ -801,6 +801,34 @@ func TestNumericScanScientificExact(t *testing.T) {
 	}
 }
 
+func TestParseNumericMantissaSignPosition(t *testing.T) {
+	for _, src := range []string{".-1", ".+2", ".-1e+1", ".+2e-1", "1.-2", "-.+2"} {
+		t.Run(src, func(t *testing.T) {
+			n, err := fbtype.ParseNumeric(src)
+			require.Error(t, err)
+			assert.False(t, n.Valid)
+		})
+	}
+
+	for _, tt := range []struct {
+		src  string
+		want string
+	}{
+		{src: "-.1", want: "-0.1"},
+		{src: "+.2", want: "0.2"},
+		{src: "-0.01", want: "-0.01"},
+		{src: "-.1e+1", want: "-1"},
+		{src: "+.2e-1", want: "0.02"},
+	} {
+		t.Run(tt.src, func(t *testing.T) {
+			n, err := fbtype.ParseNumeric(tt.src)
+			require.NoError(t, err)
+			require.True(t, n.Valid)
+			assert.Equal(t, tt.want, n.String())
+		})
+	}
+}
+
 func TestParseNumericRejectsUnsupportedExponent(t *testing.T) {
 	for _, src := range []string{
 		"0e-39",
