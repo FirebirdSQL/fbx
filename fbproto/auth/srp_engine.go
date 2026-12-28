@@ -55,8 +55,6 @@ import (
 	"fmt"
 	"io"
 	"math/big"
-
-	"modernc.org/mathutil"
 )
 
 type srpEngine struct {
@@ -284,7 +282,7 @@ func (e *srpEngine) Verifier(user, password string, salt []byte) *big.Int {
 func (e *srpEngine) ClientProof(user string, salt []byte, A, B *big.Int, K []byte) []byte {
 	n1 := srpBytesToBigInt(srpBigIntToSha1(e.prime))
 	n2 := srpBytesToBigInt(srpBigIntToSha1(e.generator))
-	n3 := mathutil.ModPowBigInt(n1, n2, e.prime)
+	n3 := e.pow(n1, n2)
 	n4 := srpStringHash(user)
 
 	digest := e.variant.hashFunc()
